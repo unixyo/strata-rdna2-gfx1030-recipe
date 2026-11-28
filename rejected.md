@@ -39,3 +39,12 @@ General lesson for this machine: any setting that takes more RAM away from the p
 | OWN-I8 `64×64` smaller tile (`STRATA_I8_TM=9`) | Raised queried occupancy `1 → 2`, but lost data reuse / arithmetic intensity and ran **19.45–26.52% slower**. Replaced by `STRATA_I8_RDNA2_SINGLE=1` (keeps `128×128` tile, halves LDS buffers). |
 | `STRATA_I8_RDNA2_SINGLE=1` combined with `STRATA_I8_RDNA2=1` | On large 128-group cache-exceeding weights (`IQ3_XXS / Q2_0`), enabling both regressed by **-2.21%** (`0.9784×`). Keep `STRATA_I8_RDNA2=0` when enabling `STRATA_I8_RDNA2_SINGLE=1`. |
 | Unconditional `STRATA_EXP_MODE=10` `TN=1` / global `STRATA_NO_MMVQ_ROWS2` | `TN=1` regressed `2+`-entry groups to **0.45–0.79×** (restricted to `max_group_entries==1` supported pairs); global 1-row MMVQ regressed `Q8_0` out / `Q3` projections and large `Q6_K` `NC=5` (restricted to measured `Q6_K` `K=2560` geometries). |
+
+## 2026-11-28 additions (Strata v4 Wave32 boundary study)
+
+| What | Result |
+|---|---|
+| Chunkwise WY triangular-solve GDN (`STRATA_GDN_RDNA2_WY`) | Mathematically valid chunkwise reformulation, but ran at **0.33–0.91×** of `STRATA_GDN_RDNA2=2` (`DPP8_NOY`) on `gfx1030` because Wave32 SIMT without matrix cores spends more work forming/solving the intra-chunk triangular system than running direct `DPP8` recurrence. Kept `0`. |
+| `STRATA_I8_RDNA2_V4` (`TM=15` OWN-I8 tile) | Ran at **0.90–0.95×** of `P5` (`STRATA_I8_RDNA2_P5=1` `TM=10/12/13`). Kept `0`. |
+| `STRATA_QSA_RDNA2_PROMPT=1` + `STRATA_EXP_RDNA2_MT=1` as global defaults | Improved sparse masked synthetic QSA (`1.51×`), uniform `T=5,6` expert groups (`1.16–1.20×`), and buffered `DFlash2` (`+1.65%` / `+4.72%`), but regressed `EXACT/MTP6` 16K prefill by **+5.11%** (`12.179 → 12.801 s`), decode by **-4.12%**, and raised 16K held-out PPL by **+1.23%** (up to `+3.70%` on English 16K). Kept default `0`. |
+| `STRATA_PF_V4_DMA_RING` | Did not beat `STRATA_PF_P5_STAGE=1` on real 16K prefill. Kept `0`. |

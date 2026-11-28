@@ -6,6 +6,8 @@ This repository records how [Strata](https://github.com/Niko1221/Strata) was tun
 
 **Result on this machine:** about 1,200-1,300 tok/s prefill on fresh 9.7K-119K prompts, 50-64 tok/s decode on short follow-up requests, 256K context, vision on. The same box started the day at 382-414 tok/s prefill (9.7K) and 26-37 tok/s decode.
 
+> **2026-11-28 P4 + P5 + v4 Update (`patches/v2/0006-*.patch`, `0007-*.patch`, [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md)):** Adds bit-exact **P4** decode/CPU optimizations (`STRATA_MMVQ_RDNA2_IL=1`, per-shape `DFlash2` `Q4_0` auto-dispatch `STRATA_DF2_RDNA2=1`, Zen 4 `Q2_0` 1-batch `STRATA_POOL_DEP_Q2=1` → **`DFlash2` Track A `86.17 → 91.16 tok/s`, `+5.79%`**), **P5** 16K prefill staging (`STRATA_I8_RDNA2_P5=1`, `STRATA_PF_P5_STAGE=1` → **16K combine `-57.85%`, `16k_r1` TTFT `12.97 → 12.61 s`**), and permanent **v4 `Prefill::Stager` multi-request DMA fault-recovery hardening** (`47/47` CPU fault-injection scenarios PASS with zero added fence on the normal path). Also documents the Wave32 boundary study (`WY` triangular GDN `0.33–0.91×` vs `DPP8`, `TM15`, QSA/MT) with non-winning candidates kept default `0`, plus sanitized `v4` configs ([`config/engine.v4-exact.example.json`](config/engine.v4-exact.example.json), [`config/engine.v4-dflash2.example.json`](config/engine.v4-dflash2.example.json)).
+>
 > **2026-11-27 v3 Update (`patches/v2/0005-v3-rdna2-zen4-exact-kernels.patch`, [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md)):** Adds 6 opt-in exact RDNA2/Zen 4 kernels (`STRATA_GDN_RDNA2=2`, `STRATA_QSA_RDNA2_LDS=1`, `STRATA_MMVQ_RDNA2_ROWS=1`, `STRATA_IQ512_EXACT_DOWN=1`, `STRATA_I8_RDNA2_SINGLE=1`, `STRATA_EXP_MODE=10`) combined with `STRATA_IQ512_EXACT_GU=1` (CTest 28/28, settings 8/8, Metal `stubs_neon.cpp` strict syntax PASS). In warm symmetric ABBA on a dedicated PCIe Gen4 NVMe (`--vram-reserve-mib 896`, `LM_I8` ON, text-only), routing-off **`EXACT_V3`** reaches **`56.8–68.3 tok/s`** (`+10.4% to +14.8%` vs `EXACT_V2` on `short`/`4k_r1`/`4k_r2`, peak **`69.19 tok/s`**, step latency `-7.0% to -9.9%` across all 5 cases), while approximate-routing **`MTP6_V3`** cuts step latency `-3.5% to -4.2%` across all 5 cases (peak **`98.76 tok/s` / `15.60 s`**). First `gfx1030` **DFlash2** (`selq4`, `STRATA_DF2_GEMM4=15`, `--spec 6 --draft-conf 0.5`) 2-track ABBA shows **`+155` expert slots** (`-305 MiB` VRAM) and beats `MTP6` on coding (**`101.2 tok/s`**, `+13.7%`, peak `105.9`), 4K structured (`+5.0%`), and essays (`+10.7%`), while `MTP6` stays faster (`+4.5–5.9%`) on high-entropy `temp=1.0` creative fiction & casual chat.
 >
 > **2026-11-26 v2 Update (Custom Patched Build on Strata `2af30ccaa` / v0.2.21.1):** Opt-in Phase 1/2 RDNA2 patches ([`patches/v2/`](patches/v2/README.md), [`results/v2-phase1-2.md`](results/v2-phase1-2.md); non-standard text-only runs, `n=1–2`) show **50–59 tok/s** warm 4K–16K decode with approximate routing OFF (`EXACT_P2` routing-off ref) and **89–101 tok/s** with approximate routing ON (`P1_MTP6`, output-changing `STRATA_ROUTE_SMART`), cut matched 16K direct SSD reads by **-55.5%** (`53.97 → 23.99 GiB`, `-11.4%` prefill time / `+12.9%` tok/s via `STRATA_LM_I8=1`), add lower-drift `P2_CAL` (`-66.1%` excess NLL vs `SMART v1` on one 808-token check, 8/8 rubric + `finish_reason=="stop"`), bundle a CPU-only verified Zen 4 AVX-512 exact IQ Gate/Up patch (`STRATA_IQ512_EXACT_GU=1`, not run in E2E tables), and add fail-closed `O_DIRECT` error handling + a read-only NVMe watchdog ([`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py)).
@@ -14,21 +16,27 @@ This repository records how [Strata](https://github.com/Niko1221/Strata) was tun
 |---|---|
 | [`hardware.md`](hardware.md) | The machine, ROCm build, engine build flags |
 | [`results/`](results/README.md) | Historical v0.1.42 measurements, VRAM breakdown, real-use request shape |
+| [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md) | **2026-11-28 P4+P5+v4:** `DFlash2` `91.16 tok/s` (`+5.8%`), 16K combine `-57.85%`, `Stager` `47/47` DMA fault hardening, and Wave32 `WY` GDN boundary notes |
 | [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md) | **2026-11-27 v3:** 6 new exact RDNA2/Zen 4 kernels (`0005`), synthetic verification, Gen4 NVMe warm ABBA (`EXACT_V3` +10–15%, `MTP6_V3`), and Linux NVMe/PCIe PM notes |
 | [`results/v2-phase1-2.md`](results/v2-phase1-2.md) | **2026-11-26 v2:** custom-build Phase 1/2 ABBA (`n=1–2`), 16K `LM_I8` I/O, 808-tok routing drift & 8-task completion check, CPU-only AVX-512 verification, and storage mitigations |
-| [`rejected.md`](rejected.md) | What was tried and lost on this hardware (updated 2026-11-27) |
-| [`config/`](config/engine.v3-exact.example.json) | Sanitized example configs (`engine.example.json` v0.1.42; `engine.v2-p1-mtp6.example.json` & `engine.v2-p2-cal.example.json` v2; **`engine.v3-exact.example.json` v3**) |
-| [`patches/`](patches/README.md) | v0.1.42 patches (`patches/engine/`, `patches/serve/`) and **v2/v3 opt-in patches on `2af30ccaa`** ([`patches/v2/`](patches/v2/README.md)) |
+| [`rejected.md`](rejected.md) | What was tried and lost on this hardware (updated 2026-11-28) |
+| [`config/`](config/engine.v4-dflash2.example.json) | Sanitized example configs (`engine.example.json` v0.1.42; `v2`/`v3`; **`engine.v4-exact.example.json` & `engine.v4-dflash2.example.json` v4**) |
+| [`patches/`](patches/README.md) | v0.1.42 patches (`patches/engine/`, `patches/serve/`) and **v2–v4 opt-in patches `0001..0007` on `2af30ccaa`** ([`patches/v2/`](patches/v2/README.md)) |
 | [`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py) | Continuous read-only sysfs NVMe health/temperature watchdog + unit tests (`test_nvme_watchdog.py`) |
 
 Related: the [RDNA2 gfx1030 AI optimization handbook](https://github.com/unixyo/rdna2-gfx1030-ai-handbook) collects operator-level measurements from the same machine. Its §9.18 covers later Strata prefill research (typical-J tiles, the warm bottleneck), which builds on this recipe and does not change its settings.
 
 ## Quick start
 
-1. Install a ROCm runtime that knows gfx103x. This machine used AMD's TheRock `gfx103X-all` 10.0.0 tarball unpacked in a user directory, with no `HSA_OVERRIDE_GFX_VERSION`.
-2. Check out Strata `v0.1.42`, apply `patches/engine/*.patch` (and `patches/serve/*.diff` if you use the Python server), build with HIP for gfx1030 (`hardware.md`).
-3. Get the ISTA-DASLab SC117 IQ3_XXS files and build the expert pack with Strata's tools. No model files are included here.
-4. Copy `config/engine.example.json`, fill in the `<...>` paths, start the server.
+### Option A — Current `v4` Stack (Strata `2af30ccaa` / `v0.2.21.1`, Recommended)
+1. Install a ROCm runtime that supports `gfx103x` (e.g. AMD TheRock `gfx103X-all` 10.0.0, without `HSA_OVERRIDE_GFX_VERSION`).
+2. Check out Strata at commit `2af30ccaa`, apply the cumulative patch series **`patches/v2/0001-*.patch` through `patches/v2/0007-*.patch`** in order via `git am` (skip standalone `0000-*`, which is an optional CPU-only single-feature cherry-pick already included inside `0001..0007`; see [`patches/v2/README.md`](patches/v2/README.md)), and build with HIP for `gfx1030`.
+3. Build the `SC117 IQ3_XXS` expert pack (and optional `DFlash2` `selq4` pack for speculative decoding) with Strata's tools.
+4. Copy [`config/engine.v4-exact.example.json`](config/engine.v4-exact.example.json) or [`config/engine.v4-dflash2.example.json`](config/engine.v4-dflash2.example.json), fill in the `<...>` paths, and start the server.
+
+### Option B — Historical `v0.1.42` Baseline Recipe
+1. Check out Strata `v0.1.42`, apply `patches/engine/*.patch` (and `patches/serve/*.diff` if using the historical Python server), and build with HIP for `gfx1030` (`hardware.md`).
+2. Copy `config/engine.example.json`, fill in the `<...>` paths, and start the server.
 
 ## What mattered most
 
@@ -47,9 +55,9 @@ Related: the [RDNA2 gfx1030 AI optimization handbook](https://github.com/unixyo/
 ## Acknowledgments
 
 - Direction, local hardware operation, and final verification: repository owner.
-- Long-horizon RDNA2/Zen4 kernel exploration and `v2`/`v3` patch authoring: **GPT Pro**.
-- Initial `v0.1.42` recipe curation, cross-checks, and documentation: **Claude**.
-- `v2`/`v3` live ABBA benchmarking, `gfx1030` `DFlash2` tuning (`STRATA_DF2_GEMM4=15` and 2-track evaluation), NVMe/PCIe PM mitigation, and repository packaging: **Gemini**.
+- Long-horizon RDNA2/Zen4 kernel exploration, `v2`/`v3` patches, and `v4` `Stager` DMA fault-recovery hardening & Wave32 boundary study: **GPT Pro**.
+- Initial `v0.1.42` recipe curation, independent cross-checks, and documentation: **Claude**.
+- `P4`/`P5` decode & 16K prefill patches (`native_mmvq_il`, `DF2_RDNA2` per-shape auto-Q4, Zen4 `POOL_DEP_Q2`, `PF_P5_STAGE`), live ABBA benchmarking, NVMe/PCIe PM mitigation, and repository packaging: **Gemini**.
 
 ## License
 

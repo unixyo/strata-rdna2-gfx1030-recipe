@@ -6,6 +6,8 @@
 
 **이 기계의 결과:** 처음 읽는 9.7K~119K 프롬프트의 프리필 약 1,200~1,300 tok/s, 짧은 후속 요청의 디코드 50~64 tok/s, 컨텍스트 256K, 이미지 입력 켬. 같은 기계의 시작점은 프리필 382~414 tok/s(9.7K), 디코드 26~37 tok/s였다.
 
+> **2026-11-28 P4 + P5 + v4 업데이트 (`patches/v2/0006-*.patch`, `0007-*.patch`, [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md)):** 비트 일치 **P4** 디코드·CPU 최적화(`STRATA_MMVQ_RDNA2_IL=1`, 형상별 `DFlash2` `Q4_0` 자동 분기 `STRATA_DF2_RDNA2=1`, Zen 4 `Q2_0` 1-batch `STRATA_POOL_DEP_Q2=1` → **`DFlash2` Track A `86.17 → 91.16 tok/s`, `+5.79%`**), **P5** 16K 프리필 스테이징(`STRATA_I8_RDNA2_P5=1`, `STRATA_PF_P5_STAGE=1` → **16K combine `-57.85%`, `16k_r1` TTFT `12.97 → 12.61 s`**), 그리고 정상 경로에 추가 fence 없이 비동기 H2D 핀 메모리 재사용/해제 수명 경계를 닫은 **v4 `Prefill::Stager` 다중 요청 장애 복구 강화**(CPU 장애 주입 `47/47` 시나리오 통과)를 추가했다. Wave32에서 행렬 코어 없이 청크 삼각계(`WY` GDN, `0.33~0.91×`)가 `DPP8` 재귀보다 느린 원인과 미채택 후보(기본값 `0` 유지)도 함께 기록했으며, `v4` 예제 설정([`config/engine.v4-exact.example.json`](config/engine.v4-exact.example.json), [`config/engine.v4-dflash2.example.json`](config/engine.v4-dflash2.example.json))을 수록했다.
+>
 > **2026-11-27 v3 업데이트 (`patches/v2/0005-v3-rdna2-zen4-exact-kernels.patch`, [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md)):** opt-in exact RDNA2·Zen 4 커널 6종(`STRATA_GDN_RDNA2=2`, `STRATA_QSA_RDNA2_LDS=1`, `STRATA_MMVQ_RDNA2_ROWS=1`, `STRATA_IQ512_EXACT_DOWN=1`, `STRATA_I8_RDNA2_SINGLE=1`, `STRATA_EXP_MODE=10`)을 `STRATA_IQ512_EXACT_GU=1`과 결합했다(CTest 28/28, settings 8/8, Metal `stubs_neon.cpp` strict syntax PASS). 전용 PCIe Gen4 NVMe(`--vram-reserve-mib 896`, `LM_I8` ON, 텍스트 전용) 웜 대칭 ABBA에서 무근사 **`EXACT_V3`** 는 전 구간 스텝당 시간 `-7.0%~-9.9%` 단축(`short`/`4k_r1`/`4k_r2` **`56.8~68.3 tok/s`**, 최고 **`69.19 tok/s`**), **`MTP6_V3`** 는 전 구간 스텝당 시간 `-3.5%~-4.2%` 단축(최고 **`98.76 tok/s` / `15.60 s`**)을 기록했다. `gfx1030` 최초 **DFlash2**(`selq4`, `STRATA_DF2_GEMM4=15`, `--spec 6 --draft-conf 0.5`) 2트랙 ABBA에서는 VRAM `~305 MiB` 절약(**`+155` 전문가 슬롯**)과 함께 코딩(**`101.2 tok/s`**, `+13.7%`, 최고 `105.9`)·4K 구조화(`+5.0%`)·논설(`+10.7%`)에서 `MTP6`를 앞섰고, 고엔트로피 `temp=1.0` 소설 창작·자유 수다에서는 `MTP6`가 `+4.5~5.9%` 우세했다.
 >
 > **2026-11-26 v2 업데이트 (Strata `2af30ccaa` / v0.2.21.1 커스텀 패치 빌드):** opt-in Phase 1·2 RDNA2 패치([`patches/v2/`](patches/v2/README.md), [`results/v2-phase1-2.md`](results/v2-phase1-2.md); 비표준 텍스트 전용, `n=1~2`) 기준 웜 4K~16K 디코드는 근사 라우팅 OFF(`EXACT_P2` routing-off 기준) **50~59 tok/s**, 근사 라우팅 ON(`P1_MTP6`, 출력 변경 `STRATA_ROUTE_SMART`) **89~101 tok/s**다. 매칭 16K 직접 SSD 읽기량은 **-55.5%**(`53.97 → 23.99 GiB`, 시간 `-11.4%` / 처리량 `+12.9%`, `STRATA_LM_I8=1`) 줄였고, 드리프트 완화형 `P2_CAL`(808토큰 1세트 기준 `SMART v1` 대비 추가 NLL `-66.1%`, 8태스크 채점 + `finish_reason=="stop"` 8/8), CPU 컴포넌트 검증 완료 Zen 4 AVX-512 exact IQ Gate/Up 패치(`STRATA_IQ512_EXACT_GU=1`, E2E 표 미포함), fail-closed `O_DIRECT` 오류 처리 및 읽기 전용 NVMe 워치독([`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py))을 포함한다.
@@ -14,21 +16,27 @@
 |---|---|
 | [`hardware.md`](hardware.md) | 기계 사양, ROCm, 엔진 빌드 옵션 |
 | [`results/`](results/README.md) | 기존 v0.1.42 측정 효과, VRAM 분해, 실제 요청 분포 |
+| [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md) | **2026-11-28 P4+P5+v4:** `DFlash2` `91.16 tok/s` (`+5.8%`), 16K combine `-57.85%`, `Stager` `47/47` 장애 복구 강화 및 Wave32 경계 분석 |
 | [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md) | **2026-11-27 v3:** 신규 exact RDNA2·Zen 4 커널 6종(`0005`), 단위 검증, Gen4 NVMe 웜 ABBA(`EXACT_V3` +10~15%, `MTP6_V3`), 리눅스 NVMe/PCIe 절전 메모 |
 | [`results/v2-phase1-2.md`](results/v2-phase1-2.md) | **2026-11-26 v2:** 커스텀 빌드 Phase 1·2 ABBA(`n=1~2`), 16K `LM_I8` I/O, 808토큰 드리프트·8태스크 완료 점검, CPU 전용 AVX-512 검증, 저장장치 완화 조치 |
-| [`rejected.md`](rejected.md) | 이 하드웨어에서 시도했다가 손해 본 것 (2026-11-27 보강) |
-| [`config/`](config/engine.v3-exact.example.json) | 자리표시자 서버 설정 (`engine.example.json` v0.1.42; `engine.v2-p1-mtp6.example.json`, `engine.v2-p2-cal.example.json` v2; **`engine.v3-exact.example.json` v3**) |
-| [`patches/`](patches/README.md) | v0.1.42 패치(`patches/engine/`, `patches/serve/`) 및 **`2af30ccaa`용 v2·v3 opt-in 패치**([`patches/v2/`](patches/v2/README.md)) |
+| [`rejected.md`](rejected.md) | 이 하드웨어에서 시도했다가 손해 본 것 (2026-11-28 보강) |
+| [`config/`](config/engine.v4-dflash2.example.json) | 자리표시자 서버 설정 (`engine.example.json` v0.1.42; `v2`/`v3`; **`engine.v4-exact.example.json` & `engine.v4-dflash2.example.json` v4**) |
+| [`patches/`](patches/README.md) | v0.1.42 패치(`patches/engine/`, `patches/serve/`) 및 **`2af30ccaa`용 v2~v4 누적 opt-in 패치 `0001..0007`**([`patches/v2/`](patches/v2/README.md)) |
 | [`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py) | 읽기 전용 sysfs 실시간 NVMe 상태·온도 워치독 및 단위 테스트(`test_nvme_watchdog.py`) |
 
 관련 자료: 같은 PC에서 잰 연산 단위 측정은 [RDNA2 gfx1030 AI 최적화 핸드북](https://github.com/unixyo/rdna2-gfx1030-ai-handbook)에 있다. 핸드북 §9.18은 이 레시피 위에서 한 Strata 프리필 후속 연구(typical-J 타일, warm 병목)이고, 이 레시피의 설정을 바꾸지 않는다.
 
 ## 빠른 시작
 
-1. gfx103x를 아는 ROCm을 준비한다. 이 기계는 AMD TheRock `gfx103X-all` 10.0.0 tarball을 사용자 폴더에 풀어 썼고, `HSA_OVERRIDE_GFX_VERSION`은 쓰지 않았다.
-2. Strata `v0.1.42`를 받아 `patches/engine/*.patch`를 적용한다. Python 서버를 쓰면 `patches/serve/*.diff`도 적용한다. 빌드 옵션은 `hardware.md`에 있다.
-3. ISTA-DASLab SC117 IQ3_XXS 파일을 받아 Strata 도구로 전문가 pack을 만든다. 이 저장소에는 모델 파일이 없다.
-4. `config/engine.example.json`을 복사해 `<...>` 경로를 채우고 서버를 켠다.
+### 방법 A — 최신 `v4` 통합 스택 (Strata `2af30ccaa` / `v0.2.21.1`, 권장)
+1. `gfx103x`를 지원하는 ROCm(예: AMD TheRock `gfx103X-all` 10.0.0, `HSA_OVERRIDE_GFX_VERSION` 미사용)을 준비한다.
+2. Strata 커밋 `2af30ccaa`를 체크아웃한 뒤 **`patches/v2/0001-*.patch` ~ `patches/v2/0007-*.patch`** 7개를 순서대로 `git am`으로 적용하고(단독 체리픽용 `0000-*`은 이미 `0001..0007`에 포함되어 있으므로 건너뛴다; 상세 [`patches/v2/README.md`](patches/v2/README.md)), `gfx1030`용 HIP으로 빌드한다.
+3. ISTA-DASLab `SC117 IQ3_XXS` 전문가 pack(및 `DFlash2` 사용 시 `selq4` pack)을 Strata 도구로 준비한다.
+4. [`config/engine.v4-exact.example.json`](config/engine.v4-exact.example.json) 또는 [`config/engine.v4-dflash2.example.json`](config/engine.v4-dflash2.example.json)을 복사해 `<...>` 경로를 채우고 서버를 켠다.
+
+### 방법 B — 초기 `v0.1.42` 기준선 재현
+1. Strata `v0.1.42`에 `patches/engine/*.patch`(및 구형 Python 서버 사용 시 `patches/serve/*.diff`)를 적용해 빌드한다(`hardware.md`).
+2. `config/engine.example.json`을 복사해 `<...>` 경로를 채우고 서버를 켠다.
 
 ## 효과가 컸던 순서
 
@@ -47,9 +55,9 @@
 ## 기여
 
 - 방향 설정, 로컬 하드웨어 운용 및 최종 검증: 리포 주인.
-- 장시간 RDNA2/Zen4 커널 탐색 및 `v2`/`v3` 패치 작성: **GPT Pro**.
-- 초기 `v0.1.42` 레시피 정리, 교차 확인 및 문서화: **Claude**.
-- `v2`/`v3` 실측 ABBA 벤치마크, `gfx1030` `DFlash2` 튜닝(`STRATA_DF2_GEMM4=15` 및 2-트랙 평가), NVMe/PCIe PM 안정화 및 리포 패키징: **Gemini**.
+- 장시간 RDNA2/Zen4 커널 탐색, `v2`/`v3` 패치 작성, `v4` `Stager` DMA 장애 복구 강화 및 Wave32 경계 실험: **GPT Pro**.
+- 초기 `v0.1.42` 레시피 정리, 독립 교차 감사 및 문서화: **Claude**.
+- `P4`/`P5` 디코드·16K 프리필 패치(`native_mmvq_il`, `DF2_RDNA2`, Zen4 `POOL_DEP_Q2`, `PF_P5_STAGE`), 실측 ABBA 벤치마크, NVMe/PCIe PM 안정화 및 리포 패키징: **Gemini**.
 
 ## 라이선스
 
