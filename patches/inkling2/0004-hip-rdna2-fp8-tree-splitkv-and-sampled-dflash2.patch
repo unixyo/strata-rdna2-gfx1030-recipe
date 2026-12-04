@@ -1,0 +1,1799 @@
+From 4547f7e1e24d93e077189db0ab7f40ff231e3d7a Mon Sep 17 00:00:00 2001
+From: unixyo <247697626+unixyo@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:16:21 +0900
+Subject: [PATCH] inkling2(hip/rdna2): add FP8 tree Split-KV and on-GPU
+ lossless sampled DFlash 2
+
+---
+ docs/SETTINGS.md                              |   3 +-
+ .../src/inkling2/hip/ink_hip_backend.hip.cpp  | 373 +++++++++++++++++-
+ .../hip/ink_hip_rdna2_trunk_attn.hip.h        | 285 +++++++++++++
+ engine/src/inkling2/hip/ink_hip_tree.hip.h    | 129 ++++++
+ terminal/data/settings-register.json          | 236 ++++++-----
+ 5 files changed, 924 insertions(+), 102 deletions(-)
+
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index fbe51d075..90b27fa83 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -473,7 +473,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ 
+-## Switches that go back to earlier behaviour (147)
++## Switches that go back to earlier behaviour (148)
+ 
+ These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
+ version made it the default.
+@@ -536,6 +536,7 @@ version made it the default.
+ | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_RDNA2_Q8G32_FAST` | on / off | AMD | - | - |
++| `STRATA_INK_RDNA2_SAMPLED_SPEC` | on / off | AMD | - | - |
+ | `STRATA_INK_RDNA2_SF4_PIPE` | on / off | AMD | - | - |
+ | `STRATA_INK_ROCBLAS` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_ROCBLAS_DENSE` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+diff --git a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+index a0cc00ae8..584f1f58f 100644
+--- a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
++++ b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+@@ -565,6 +565,7 @@ public:
+ 
+     bool supports_sampled_spec() const noexcept override {
+         if (r9700_ != nullptr) return r9700_->cfg.spec_opt && has_dspark_;
++        if (mem_info_.gen == AmdGen::Rdna2 && rdna2_tier_ >= 2 && has_df2_ && df2_ != nullptr && rdna2_sampled_spec_) return true;
+         return halo_ && halo_->cfg.sampled_tree && has_dspark_;
+     }
+ 
+@@ -5782,6 +5783,287 @@ public:
+         return n_acc;
+     }
+ 
++    // RDNA2 On-GPU Lossless Multi-Branch Sampled DFlash 2 Step (temperature > 0, zero full-vocab D2H!)
++    int df2_spec_step_sampled_rdna2(
++        int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
++        float temperature, int top_k, float top_p, float min_p,
++        uint64_t rng_seed, uint64_t rng_offset,
++        int32_t* out_emitted, int* out_drafted, std::string& err) {
++        if (rdna2_tier_ < 2 || !has_df2_ || !df2_ || !rdna2_sampled_spec_ || max_emit <= 1 || out_emitted == nullptr) return 0;
++        if (temperature <= 0.0f || top_k > 128) return 0;
++        if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
++        auto& sl = slots_[slot];
++        if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
++        if (c_.head_dim > 128 || c_.d_rel > 16 || (c_.rel_extent & 3) != 0) return 0;
++        for (bool ok_l : layer_all_gpu_) if (!ok_l) return 0;
++        if (static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) {
++            // Do not decrement here: fall-through df2_draft() in ink_serve.h consumes 1 skip and emits a clean plain step.
++            return 0;
++        }
++
++        const int max_draft = std::min(7, max_emit - 1);
++        if (max_draft <= 0) return 0;
++        int32_t ids[7] = {};
++        float conf[7] = {};
++        if (!df2_->draft(slot, anchor_tok, anchor_pos, ids, conf, err)) return 0;
++
++        // Match df2_draft() expected-tokens-per-cost rule cleanly (pure linear chain, no mb=2 thrashing).
++        double pref_p[9];
++        pref_p[0] = 1.0;
++        double cum = 1.0;
++        for (int i = 0; i < 7; ++i) {
++            const double rc = std::max(0.0, std::min(1.0, static_cast<double>(conf[i])));
++            cum *= std::pow(rc, df2_->conf_pow);
++            pref_p[i + 1] = pref_p[i] + cum;
++        }
++        const int ctx_m_cap = (anchor_pos >= 12288) ? 5 : 8;
++        const int want = std::min(ctx_m_cap, max_draft + 1);
++        int best_m = std::min(3, want);
++        double best_rate = -1.0;
++        static constexpr double kVerifyMsRdna2[9] = {0.0, 11.5, 14.2, 16.0, 17.9, 19.9, 22.0, 24.2, 26.5};
++        constexpr double kDraftMsRdna2 = 2.60;
++        if (df2_ratio_set_) {
++            for (int mb = 1; mb <= want; ++mb) {
++                if (mb < 3 && df2_plain_ <= 0.0) continue;
++                const double exp_frac = 1.0 - std::pow(15.0 / 16.0, static_cast<double>(mb));
++                double rate = pref_p[mb - 1] / (1.0 + df2_ratio_ * exp_frac);
++                if (mb < 3) rate *= df2_plain_;
++                if (rate > best_rate) { best_rate = rate; best_m = mb; }
++            }
++        } else {
++            const double kv_span = static_cast<double>(std::max(0, anchor_pos - 1024));
++            for (int mb = 3; mb <= want; ++mb) {
++                const double kv_ms = ((mb <= 5) ? 0.00014 : 0.00020) * kv_span;
++                const double vms = kVerifyMsRdna2[mb] + kv_ms;
++                const double rate = pref_p[mb - 1] / (kDraftMsRdna2 + vms);
++                if (rate > best_rate) { best_rate = rate; best_m = mb; }
++            }
++        }
++        int nd = best_m - 1;
++        static const int fixed_nd = std::getenv("STRATA_INK_DFLASH2_FIXED") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_FIXED")) : 0;
++        if (fixed_nd > 0) nd = std::min(fixed_nd, max_draft);
++        if (nd <= 0) {
++            if (static_cast<size_t>(slot) < df2_skip_.size()) {
++                df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 2);
++                df2_skip_[slot] = df2_plain_run_[slot] + 1;  // +1 absorbed by fall-through df2_draft()
++            }
++            return 0;
++        }
++        if (static_cast<size_t>(slot) < df2_skip_.size()) {
++            df2_plain_run_[slot] = 0;
++            df2_skip_[slot] = 0;
++        }
++
++        int32_t t_tok[kTreeMaxM];
++        int32_t t_par[kTreeMaxM];
++        int32_t t_dep[kTreeMaxM];
++        t_tok[0] = anchor_tok;
++        t_par[0] = -1;
++        t_dep[0] = 0;
++        int M = 1;
++        for (int i = 0; i < nd && M < 8; ++i) {
++            t_tok[M] = ids[i];
++            t_par[M] = M - 1;
++            t_dep[M] = i + 1;
++            ++M;
++        }
++
++        if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
++        if (!ensure_tree_scratch(err)) return 0;
++        if (!ensure_rdna2_sampled_tree_scratch(err)) return 0;
++        if (!sl.sconv_snap_k.dev_ptr) {
++            const int trunk_kvd = c_.n_kv * c_.head_dim;
++            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
++            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
++            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
++            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
++            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2s snap k", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2s snap v", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2s snap a", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2s snap m", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2s rec k", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2s rec v", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2s rec a", err) ||
++                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2s rec m", err)) {
++                return 0;
++            }
++        }
++
++        TreeMetaDev h_tmeta{};
++        h_tmeta.base_pos = anchor_pos;
++        h_tmeta.slot = slot;
++        int max_dep = 0;
++        int32_t h_sids[kTreeMaxM], h_pos[kTreeMaxM], h_img[kTreeMaxM];
++        for (int m = 0; m < M; ++m) {
++            const int a1 = t_par[m];
++            const int a2 = (a1 >= 0) ? t_par[a1] : (a1 - 1);
++            const int a3 = (a2 >= 0) ? t_par[a2] : (a2 - 1);
++            h_tmeta.anc1[m] = a1;
++            h_tmeta.anc2[m] = a2;
++            h_tmeta.anc3[m] = a3;
++            uint32_t msk = (1u << m);
++            int p = a1;
++            while (p >= 0) { msk |= (1u << p); p = t_par[p]; }
++            h_tmeta.mask[m] = msk;
++            h_sids[m] = slot;
++            h_pos[m] = anchor_pos + t_dep[m];
++            h_img[m] = -1;
++            max_dep = std::max(max_dep, t_dep[m]);
++        }
++
++        for (int d = 0; d <= max_dep; ++d) {
++            const int p = anchor_pos + d;
++            const int swa_lp = (p % swa_ring_) >> 6;
++            const int glb_lp = p >> 6;
++            for (int i = 0; i < c_.n_swa_visits; ++i) {
++                if (!swa_pools_[i].ensure_page(slot, swa_lp, stream_, err, 0u)) return 0;
++            }
++            for (int i = 0; i < c_.n_global_visits; ++i) {
++                if (!glob_pools_[i].ensure_page(slot, glb_lp, stream_, err, 0u)) return 0;
++            }
++        }
++        for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return 0;
++        for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return 0;
++
++        uint64_t kv_gen_sum = (1ULL + dspark_ptr_gen_);
++        for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
++        for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
++        if (kv_gen_sum != tree_kv_desc_gen_) {
++            std::vector<KvVisitDesc> h_descs(c_.n_visits);
++            for (int v = 0; v < c_.n_visits; ++v) {
++                const int ip = (v < c_.core_start) ? v
++                    : ((v < c_.core_start + c_.num_passes * (c_.core_end - c_.core_start))
++                        ? (c_.core_start + (v - c_.core_start) % (c_.core_end - c_.core_start))
++                        : (c_.core_end + (v - c_.core_start - c_.num_passes * (c_.core_end - c_.core_start))));
++                const bool is_swa = c_.is_swa[ip] != 0;
++                const VisitKvPool& kvp = is_swa ? swa_pools_[c_.visit_kv_slot[v]] : glob_pools_[c_.visit_kv_slot[v]];
++                h_descs[v] = {
++                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
++                    reinterpret_cast<float*>(kvp.k_scales.dev_ptr),
++                    reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
++                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr),
++                    kvp.max_pages_per_slot,
++                    is_swa ? swa_ring_ : 0
++                };
++            }
++            if (!hip_ok(hipMemcpyAsync(d_tree_kv_descs_.dev_ptr, h_descs.data(),
++                                       h_descs.size() * sizeof(KvVisitDesc), hipMemcpyHostToDevice, stream_),
++                        "rdna2 df2s tree kv descs H2D", err)) return 0;
++            tree_kv_desc_gen_ = kv_gen_sum;
++        }
++
++        (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
++        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
++        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
++        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
++        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
++
++        if (!forward_tree_verify(M, slot, kv_gen_sum, err, /*sampled_mode=*/true)) return 0;
++
++        (void)hipMemcpyAsync(d_rdna2_st_tok_.dev_ptr, t_tok, M * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
++        (void)hipMemcpyAsync(d_rdna2_st_par_.dev_ptr, t_par, M * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
++        const uint64_t off_use = rng_offset ? rng_offset : (rdna2_rng_ctr_ += 64ULL);
++        rdna2::k_rdna2_tree_verify_stochastic_walk<<<1, 32, 0, stream_>>>(
++            reinterpret_cast<const float*>(d_rdna2_cand_val_.dev_ptr),
++            reinterpret_cast<const int32_t*>(d_rdna2_cand_idx_.dev_ptr),
++            reinterpret_cast<const uint8_t*>(d_rdna2_cand_fin_.dev_ptr),
++            reinterpret_cast<const int32_t*>(d_rdna2_st_tok_.dev_ptr),
++            reinterpret_cast<const int32_t*>(d_rdna2_st_par_.dev_ptr),
++            temperature, top_k, top_p, min_p, rng_seed, off_use, M, c_.vocab_unpadded, max_emit,
++            reinterpret_cast<rdna2::SampledWinPath8*>(d_rdna2_st_wp_.dev_ptr));
++
++        rdna2::SampledWinPath8 wp8{};
++        if (!hip_ok(hipMemcpyAsync(&wp8, d_rdna2_st_wp_.dev_ptr, sizeof(rdna2::SampledWinPath8), hipMemcpyDeviceToHost, stream_), "rdna2 df2s wp D2H", err) ||
++            !hip_ok(hipStreamSynchronize(stream_), "rdna2 df2s verify sync", err)) {
++            return 0;
++        }
++        if (wp8.n_acc <= 0) {
++            if (wp8.n_acc < 0) { err = "non-finite target logits in RDNA2 sampled tree verify"; return -1; }
++            return 0;
++        }
++
++        const int n_acc = std::min(wp8.n_acc, 8);
++        WinPath8 wp{};
++        wp.n_acc = n_acc;
++        for (int k = 0; k < n_acc; ++k) {
++            wp.idx[k] = wp8.idx[k];
++            out_emitted[k] = wp8.emitted[k];
++        }
++
++        const int trunk_kvd = c_.n_kv * c_.head_dim;
++        const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
++        k_sconv_commit_tree_pair<<<dim3((trunk_kvd + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
++            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_snap_k.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_rec_k.dev_ptr),
++            reinterpret_cast<const uint16_t*>(d_tree_rec_k_.dev_ptr),
++            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_snap_v.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_rec_v.dev_ptr),
++            reinterpret_cast<const uint16_t*>(d_tree_rec_v_.dev_ptr),
++            wp, slot, max_slots_, c_.n_visits, trunk_kvd);
++        k_sconv_commit_tree_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
++            reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_snap_attn.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_rec_attn.dev_ptr),
++            reinterpret_cast<const uint16_t*>(d_tree_rec_attn_.dev_ptr),
++            reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_snap_mlp.dev_ptr),
++            reinterpret_cast<uint16_t*>(sl.sconv_rec_mlp.dev_ptr),
++            reinterpret_cast<const uint16_t*>(d_tree_rec_mlp_.dev_ptr),
++            wp, slot, max_slots_, c_.n_visits, c_.hidden);
++        if (is_fp8) {
++            k3_kv_commit_tree_all<true><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
++                reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
++                reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
++                reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
++                wp, slot, anchor_pos, c_.n_visits, trunk_kvd);
++        } else {
++            k3_kv_commit_tree_all<false><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
++                reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
++                reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
++                reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
++                wp, slot, anchor_pos, c_.n_visits, trunk_kvd);
++        }
++
++        k_gather_tree_taps4<<<dim3((c_.hidden + 255) / 256, n_acc), 256, 0, stream_>>>(
++            reinterpret_cast<const float*>(sc_taps_[0].dev_ptr),
++            reinterpret_cast<const float*>(sc_taps_[1].dev_ptr),
++            reinterpret_cast<const float*>(sc_taps_[2].dev_ptr),
++            reinterpret_cast<const float*>(sc_taps_[3].dev_ptr),
++            reinterpret_cast<float*>(d_tree_taps_win_[0].dev_ptr),
++            reinterpret_cast<float*>(d_tree_taps_win_[1].dev_ptr),
++            reinterpret_cast<float*>(d_tree_taps_win_[2].dev_ptr),
++            reinterpret_cast<float*>(d_tree_taps_win_[3].dev_ptr),
++            wp, c_.hidden);
++        k_fill_win_slot_pos<<<1, 32, 0, stream_>>>(
++            reinterpret_cast<int32_t*>(sc_slot_ids_.dev_ptr),
++            reinterpret_cast<int32_t*>(sc_pos_.dev_ptr),
++            slot, anchor_pos, n_acc);
++        if (df2_->ensure_slot(slot)) {
++            int32_t h_win_sids[8], h_win_pos[8];
++            for (int i = 0; i < n_acc; ++i) { h_win_sids[i] = slot; h_win_pos[i] = anchor_pos + i; }
++            df2_->note_ingest(h_win_sids, h_win_pos, n_acc);
++            static const bool no_ingest = std::getenv("STRATA_INK_DFLASH2_NOINGEST") != nullptr;
++            if (!no_ingest) {
++                df2_->ingest_dev(
++                    reinterpret_cast<const float*>(d_tree_taps_win_[0].dev_ptr),
++                    reinterpret_cast<const float*>(d_tree_taps_win_[1].dev_ptr),
++                    reinterpret_cast<const float*>(d_tree_taps_win_[2].dev_ptr),
++                    reinterpret_cast<const float*>(d_tree_taps_win_[3].dev_ptr),
++                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
++                    reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr),
++                    n_acc);
++            }
++        }
++        sl.seq_len = anchor_pos + n_acc;
++        sl.has_snap = true;
++        sl.snap_seq_len = anchor_pos;
++        sl.sconv_rec_n = n_acc;
++        if (out_drafted) *out_drafted = M - 1;
++        return n_acc;
++    }
++
+     // Wave-7 Full On-GPU W=4 Multi-Branch Adaptive Beam Tree DSpark Speculative Step (greedy, no penalties)!
+     // Matches InkBackend::dspark_spec_step_greedy exact ABI (#398) with zero file overlaps outside hip/.
+ #ifdef __clang__
+@@ -6480,6 +6762,10 @@ public:
+             return dspark_spec_step_sampled_r9700(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
+                                                   rng_seed, rng_offset, out_emitted, out_drafted, err);
+         }
++        if (mem_info_.gen == AmdGen::Rdna2 && rdna2_tier_ >= 2 && has_df2_ && df2_ != nullptr && rdna2_sampled_spec_) {
++            return df2_spec_step_sampled_rdna2(slot, anchor_tok, anchor_pos, max_emit, temperature, top_k, top_p, min_p,
++                                               rng_seed, rng_offset, out_emitted, out_drafted, err);
++        }
+         if (!halo_ || !halo_->cfg.sampled_tree || !has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
+         return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
+                                      /*sampled=*/true, temperature, top_k, top_p, min_p, rng_seed, rng_offset,
+@@ -12410,7 +12696,7 @@ private:
+                                                 r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
+                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
+                 if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
+-                    if (r9700_ || halo_) invalidate_graph();
++                    invalidate_graph();
+                     free_gpu_buffer(sc_logits_);
+                     hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
+                     if (le != hipSuccess && r9700_) {
+@@ -12638,6 +12924,36 @@ private:
+         return true;
+     }
+ 
++    bool ensure_rdna2_sampled_tree_scratch(std::string& err) {
++        // Pre-size sc_logits_ to full 8-row tree capacity once so growing M in [2..8] never invalidates HIP graphs!
++        const size_t min_lbytes = 8u * static_cast<size_t>(c_.vocab_unpadded) * sizeof(float);
++        if (sc_logits_.bytes < min_lbytes) {
++            invalidate_graph();
++            free_gpu_buffer(sc_logits_);
++            if (!hip_ok(alloc_gpu_buffer(sc_logits_, min_lbytes, mem_info_.is_uma), "rdna2 tree sampled logits", err)) return false;
++        }
++        if (d_rdna2_cand_val_.dev_ptr && d_rdna2_cand_idx_.dev_ptr && d_rdna2_cand_fin_.dev_ptr &&
++            d_rdna2_st_tok_.dev_ptr && d_rdna2_st_par_.dev_ptr && d_rdna2_st_wp_.dev_ptr) {
++            return true;
++        }
++        auto al = [&](GpuBuffer& b, size_t bytes) -> bool {
++            if (b.dev_ptr) return true;
++            return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), "rdna2 sampled tree scratch", err);
++        };
++        if (al(d_rdna2_cand_val_, 12u * 128u * sizeof(float)) &&
++            al(d_rdna2_cand_idx_, 12u * 128u * sizeof(int32_t)) &&
++            al(d_rdna2_cand_fin_, 12u * sizeof(uint8_t)) &&
++            al(d_rdna2_st_tok_, 12u * sizeof(int32_t)) &&
++            al(d_rdna2_st_par_, 12u * sizeof(int32_t)) &&
++            al(d_rdna2_st_wp_, sizeof(rdna2::SampledWinPath8))) {
++            return true;
++        }
++        free_gpu_buffer(d_rdna2_cand_val_); free_gpu_buffer(d_rdna2_cand_idx_);
++        free_gpu_buffer(d_rdna2_cand_fin_); free_gpu_buffer(d_rdna2_st_tok_);
++        free_gpu_buffer(d_rdna2_st_par_); free_gpu_buffer(d_rdna2_st_wp_);
++        return false;
++    }
++
+     // Exact 48-Visit Tree Verify + On-GPU Greedy Argmax (or Top-128 Sampled) (100% HIP-Graphable!)
+     bool forward_tree_verify(int B, int slot, uint64_t kv_gen_sum, std::string& err, bool sampled_mode = false) {
+         const int max_b = (r9700_ && r9700_->cfg.spec_opt) ? kTreeMaxM : 12;
+@@ -12650,8 +12966,15 @@ private:
+         const int tprof_lvl = (std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0);
+         const bool tprof_detail = (tprof_lvl >= 2);
+         const bool use_r9700_tgraph = (r9700_ && (B > 12 || sampled_mode));
++        const bool use_rdna2_sampled = (sampled_mode && !r9700_ && mem_info_.gen == AmdGen::Rdna2 && rdna2_tier_ >= 2);
+         if (sampled_mode) {
+-            if (!r9700_ || !r9700_->ensure_cand_cap(B)) return false;
++            if (r9700_) {
++                if (!r9700_->ensure_cand_cap(B)) return false;
++            } else if (use_rdna2_sampled) {
++                if (!ensure_rdna2_sampled_tree_scratch(err)) return false;
++            } else {
++                return false;
++            }
+             {   // a sampling request takes the exact full-vocabulary rows in every mode (the Q4 screen only serves greedy rows and drafting)
+                 const size_t lbytes = static_cast<size_t>(B) * c_.vocab_unpadded * sizeof(float);
+                 if (sc_logits_.bytes < lbytes) {
+@@ -12666,16 +12989,16 @@ private:
+         }
+         hipGraphExec_t& g_exec = use_r9700_tgraph
+             ? (sampled_mode ? r9700_->graph_tree16_sampled[B] : r9700_->graph_tree16_greedy[B])
+-            : graph_tree_verify_exec_[B];
++            : (use_rdna2_sampled ? graph_tree_verify_sampled_exec_[B] : graph_tree_verify_exec_[B]);
+         int& tg_slot = use_r9700_tgraph
+             ? (sampled_mode ? r9700_->t16_s_slot[B] : r9700_->t16_g_slot[B])
+-            : tgraph_slot_[B];
++            : (use_rdna2_sampled ? tgraph_s_slot_[B] : tgraph_slot_[B]);
+         uint64_t& tg_gen = use_r9700_tgraph
+             ? (sampled_mode ? r9700_->t16_s_gen[B] : r9700_->t16_g_gen[B])
+-            : tgraph_kv_gen_[B];
++            : (use_rdna2_sampled ? tgraph_s_kv_gen_[B] : tgraph_kv_gen_[B]);
+         int& tg_scB = use_r9700_tgraph
+             ? (sampled_mode ? r9700_->t16_s_scB[B] : r9700_->t16_g_scB[B])
+-            : tgraph_scratch_B_[B];
++            : (use_rdna2_sampled ? tgraph_s_scratch_B_[B] : tgraph_scratch_B_[B]);
+         bool do_tgraph_capture = !tprof_detail;
+         if (!tprof_detail) {
+             if (g_exec != nullptr && tg_slot == slot && tg_gen == kv_gen_sum && tg_scB == scratch_B_) {
+@@ -13422,6 +13745,16 @@ private:
+                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
+                         sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                     k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
++                } else if (is_fp8 && mem_info_.gen == AmdGen::Rdna2 && rdna2_tier_ >= 1) {
++                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
++                    k3_flash_tree_splitkv_part_fp8<<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
++                        q, rbias, sinks, d_tm, pos_dev,
++                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
++                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
++                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
++                        tk_v, tv_v,
++                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
++                    k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                 } else if (is_fp8) {
+                     k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                         q, gatea, rbias, sinks, d_tm, pos_dev,
+@@ -14156,6 +14489,16 @@ private:
+                     reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                     r9700_->d_cand_fin.dev_ptr, B, V);
+             }
++        } else if (use_rdna2_sampled) {
++            k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
++                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
++                h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
++                reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
++            rdna2::k_rdna2_logits_topk128<<<B, 256, 0, stream_>>>(
++                reinterpret_cast<const float*>(sc_logits_.dev_ptr),
++                reinterpret_cast<float*>(d_rdna2_cand_val_.dev_ptr),
++                reinterpret_cast<int32_t*>(d_rdna2_cand_idx_.dev_ptr),
++                reinterpret_cast<uint8_t*>(d_rdna2_cand_fin_.dev_ptr), B, V);
+         } else if (r9700_v2() && !exact_rows_ && r9700_->screen_q4_full_vocab > 0) {
+             launch_r9700_q4_head(h_norm, nullptr, B, /*mode=*/1,
+                                  nullptr, nullptr, nullptr,
+@@ -15716,6 +16059,13 @@ private:
+             tgraph_slot_[b] = -1;
+             tgraph_kv_gen_[b] = 0;
+             tgraph_scratch_B_[b] = 0;
++            if (graph_tree_verify_sampled_exec_[b]) {
++                (void)hipGraphExecDestroy(graph_tree_verify_sampled_exec_[b]);
++                graph_tree_verify_sampled_exec_[b] = nullptr;
++            }
++            tgraph_s_slot_[b] = -1;
++            tgraph_s_kv_gen_[b] = 0;
++            tgraph_s_scratch_B_[b] = 0;
+         }
+         for (int k = 0; k <= 8; ++k) {
+             if (graph_tree_ctx_exec_[k]) {
+@@ -15861,6 +16211,9 @@ private:
+         free_gpu_buffer(d_tree_arg_i_); free_gpu_buffer(d_tree_arg_out_);
+         free_gpu_buffer(d_tree_kv_descs_);
+         for (int k = 0; k < 4; ++k) free_gpu_buffer(d_tree_taps_win_[k]);
++        free_gpu_buffer(d_rdna2_cand_val_); free_gpu_buffer(d_rdna2_cand_idx_);
++        free_gpu_buffer(d_rdna2_cand_fin_); free_gpu_buffer(d_rdna2_st_tok_);
++        free_gpu_buffer(d_rdna2_st_par_); free_gpu_buffer(d_rdna2_st_wp_);
+         for (int i = 0; i < 3; ++i) { free_gpu_buffer(d_ds_k_ptrs_[i]); free_gpu_buffer(d_ds_v_ptrs_[i]); }
+         free_gpu_buffer(d_ds_frnn_ptrs_);
+         free_gpu_buffer(sc_slot_ids_); free_gpu_buffer(sc_pos_); free_gpu_buffer(sc_tok_ids_); free_gpu_buffer(sc_img_idx_);
+@@ -16038,6 +16391,8 @@ private:
+     bool rdna2_sf4_i8_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_SF4_I8"); return !(e && e[0] == '0'); }();
+     bool rdna2_q8g32_fast_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_Q8G32_FAST"); return !(e && e[0] == '0'); }();
+     bool rdna2_sf4_pipe_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_SF4_PIPE"); return !(e && e[0] == '0'); }();
++    bool rdna2_sampled_spec_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_SAMPLED_SPEC"); return !(e && e[0] == '0'); }();
++    uint64_t rdna2_rng_ctr_ = 0;
+     bool use_i8_moe_wmma_ = true;
+     KvDtype default_kv_dtype_ = KvDtype::FP16;
+     bool has_dspark_ = false;
+@@ -16213,6 +16568,8 @@ private:
+     GpuBuffer d_tree_rec_k_, d_tree_rec_v_, d_tree_rec_attn_, d_tree_rec_mlp_;
+     GpuBuffer d_tree_h_f16_, d_tree_arg_v_, d_tree_arg_i_, d_tree_arg_out_, d_tree_kv_descs_;
+     GpuBuffer d_tree_taps_win_[4];
++    GpuBuffer d_rdna2_cand_val_, d_rdna2_cand_idx_, d_rdna2_cand_fin_;
++    GpuBuffer d_rdna2_st_tok_, d_rdna2_st_par_, d_rdna2_st_wp_;
+     uint64_t tree_kv_desc_gen_ = 0;
+     hipGraphExec_t graph_beam_draft_exec_ = nullptr;
+     int beam_graph_slot_ = -1;
+@@ -16221,6 +16578,10 @@ private:
+     int tgraph_slot_[13] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+     uint64_t tgraph_kv_gen_[13]{};
+     int tgraph_scratch_B_[13]{};
++    hipGraphExec_t graph_tree_verify_sampled_exec_[13]{};
++    int tgraph_s_slot_[13] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
++    uint64_t tgraph_s_kv_gen_[13]{};
++    int tgraph_s_scratch_B_[13]{};
+     hipGraphExec_t graph_tree_ctx_exec_[9]{};
+     uint64_t tctx_graph_gen_[9]{};
+     int tctx_graph_B_[9]{};
+diff --git a/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h b/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
+index efa6672d6..8574a5167 100644
+--- a/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
++++ b/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
+@@ -1949,4 +1949,289 @@ __global__ void __launch_bounds__(256) k_rdna2_loop_ctrl_up_fused(
+     }
+ }
+ 
++// =================================================================================================
++// 7. RDNA2 Wave32 On-GPU Lossless Sampled Speculative Tree Verify (temperature > 0, zero vocab D2H!)
++//    - k_rdna2_logits_topk128: extracts exact top-128 (val, id) descending (smaller id wins ties)
++//      plus every-67th finite check matching ink_serve.h finite_logits().
++//    - k_rdna2_tree_verify_stochastic_walk: SpecInfer/Chen exact sequential multi-branch lossless
++//      rejection walk in double precision with LDS s_p[128] (0 private scratch spill on gfx1030!).
++// =================================================================================================
++struct SampledWinPath8 {
++    int32_t n_acc;
++    int32_t idx[8];
++    int32_t emitted[8];
++};
++
++__device__ __forceinline__ uint32_t rdna2_philox_u32(uint64_t seed, uint64_t ctr) {
++    uint32_t k0 = static_cast<uint32_t>(seed);
++    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
++    uint32_t c0 = static_cast<uint32_t>(ctr);
++    uint32_t c1 = static_cast<uint32_t>(ctr >> 32);
++    uint32_t c2 = 0x9E3779B9u;
++    uint32_t c3 = 0xBB67AE85u;
++#pragma unroll
++    for (int r = 0; r < 10; ++r) {
++        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
++        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
++        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
++        const uint32_t lo0 = static_cast<uint32_t>(p0);
++        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
++        const uint32_t lo1 = static_cast<uint32_t>(p1);
++        c0 = hi1 ^ c1 ^ k0;
++        c1 = lo1;
++        c2 = hi0 ^ c3 ^ k1;
++        c3 = lo0;
++        k0 += 0x9E3779B9u;
++        k1 += 0xBB67AE85u;
++    }
++    return c0;
++}
++
++__device__ __forceinline__ double rdna2_philox_u01(uint64_t seed, uint64_t ctr) {
++    const uint32_t a = rdna2_philox_u32(seed, ctr * 2ULL);
++    const uint32_t b = rdna2_philox_u32(seed, ctr * 2ULL + 1ULL);
++    const uint64_t r53 = ((static_cast<uint64_t>(a) << 21) ^ static_cast<uint64_t>(b)) & ((1ULL << 53) - 1ULL);
++    return static_cast<double>(r53) * (1.0 / 9007199254740992.0);
++}
++
++__global__ void __launch_bounds__(256) k_rdna2_logits_topk128(
++    const float* __restrict__ logits,       // [n_rows, V]
++    float* __restrict__ out_val,            // [n_rows, 128]
++    int32_t* __restrict__ out_idx,          // [n_rows, 128]
++    uint8_t* __restrict__ out_finite,       // [n_rows]
++    int n_rows, int V) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    const int row = blockIdx.x;
++    if (row >= n_rows) return;
++    const int tid = threadIdx.x;
++    const float* lg = logits + static_cast<size_t>(row) * V;
++
++    __shared__ int s_fin;
++    if (tid == 0) s_fin = 1;
++    __syncthreads();
++    bool ok = true;
++    for (int i = tid * 67; i < V; i += 256 * 67) {
++        if (!isfinite(lg[i])) { ok = false; break; }
++    }
++    if (!ok) atomicAnd(&s_fin, 0);
++
++    constexpr int kLoc = 8;
++    float lv[kLoc];
++    int32_t li[kLoc];
++#pragma unroll
++    for (int k = 0; k < kLoc; ++k) { lv[k] = -1e38f; li[k] = V; }
++
++    for (int i = tid; i < V; i += 256) {
++        const float v = lg[i];
++        if (v > lv[kLoc - 1] || (v == lv[kLoc - 1] && i < li[kLoc - 1])) {
++            int j = kLoc - 1;
++            while (j > 0 && (v > lv[j - 1] || (v == lv[j - 1] && i < li[j - 1]))) {
++                lv[j] = lv[j - 1];
++                li[j] = li[j - 1];
++                --j;
++            }
++            lv[j] = v;
++            li[j] = i;
++        }
++    }
++
++    __shared__ float s_v[256 * kLoc];
++    __shared__ int32_t s_i[256 * kLoc];
++    __shared__ float s_wmax[8];
++    __shared__ int32_t s_wid[8];
++    __shared__ int32_t s_wpos[8];
++    __shared__ int32_t s_win;
++
++#pragma unroll
++    for (int k = 0; k < kLoc; ++k) {
++        s_v[tid * kLoc + k] = lv[k];
++        s_i[tid * kLoc + k] = li[k];
++    }
++    __syncthreads();
++
++    const int K = min(128, V);
++    const int wave = tid >> 5;
++    const int lane = tid & 31;
++    int cur_k = 0;
++    for (int out_k = 0; out_k < K; ++out_k) {
++        float bv = (cur_k < kLoc) ? s_v[tid * kLoc + cur_k] : -1e38f;
++        int32_t bi = (cur_k < kLoc) ? s_i[tid * kLoc + cur_k] : V;
++        int32_t bp = tid;
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            const float ov = __shfl_xor(bv, off, 32);
++            const int32_t oi = __shfl_xor(bi, off, 32);
++            const int32_t op = __shfl_xor(bp, off, 32);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
++        }
++        if (lane == 0) { s_wmax[wave] = bv; s_wid[wave] = bi; s_wpos[wave] = bp; }
++        __syncthreads();
++        if (tid == 0) {
++            float gv = s_wmax[0]; int32_t gi = s_wid[0]; int32_t gp = s_wpos[0];
++            for (int w = 1; w < 8; ++w) {
++                if (s_wmax[w] > gv || (s_wmax[w] == gv && s_wid[w] < gi)) {
++                    gv = s_wmax[w]; gi = s_wid[w]; gp = s_wpos[w];
++                }
++            }
++            out_val[static_cast<size_t>(row) * 128 + out_k] = gv;
++            out_idx[static_cast<size_t>(row) * 128 + out_k] = gi;
++            s_win = gp;
++        }
++        __syncthreads();
++        if (tid == s_win) ++cur_k;
++        __syncthreads();
++    }
++    if (tid == 0) out_finite[row] = static_cast<uint8_t>(s_fin != 0 ? 1 : 0);
++#else
++    (void)logits; (void)out_val; (void)out_idx; (void)out_finite; (void)n_rows; (void)V;
++#endif
++}
++
++__global__ void __launch_bounds__(32) k_rdna2_tree_verify_stochastic_walk(
++    const float* __restrict__ top_val,       // [M, 128] descending exact target logits
++    const int32_t* __restrict__ top_idx,     // [M, 128]
++    const uint8_t* __restrict__ top_fin,     // [M]
++    const int32_t* __restrict__ tree_tok,    // [M]
++    const int32_t* __restrict__ tree_par,    // [M]
++    float temperature, int top_k, float top_p, float min_p,
++    uint64_t rng_seed, uint64_t rng_offset,
++    int M, int V, int max_emit,
++    SampledWinPath8* __restrict__ out_wp) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    __shared__ double s_p[128];
++    __shared__ int s_ch[8];
++    __shared__ SampledWinPath8 s_wp;
++    if (threadIdx.x != 0) return;
++
++    s_wp.n_acc = 0;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) { s_wp.idx[i] = 0; s_wp.emitted[i] = 0; }
++    if (M <= 0 || M > 8 || temperature <= 0.0f) {
++        *out_wp = s_wp;
++        return;
++    }
++    const int K = max(1, min(top_k, min(V, 128)));
++    const int emit_lim = max(1, min(max_emit, 8));
++    uint64_t rng_ctr = rng_offset;
++
++    int cur = 0;
++    while (s_wp.n_acc < emit_lim) {
++        if (top_fin && top_fin[cur] == 0) {
++            s_wp.n_acc = -1;
++            *out_wp = s_wp;
++            return;
++        }
++        const float* tv = top_val + static_cast<size_t>(cur) * 128;
++        const int32_t* ti = top_idx + static_cast<size_t>(cur) * 128;
++
++        // 1. Exact target distribution matching ink_serve.h ink_sample_top()
++        const double mx = static_cast<double>(tv[0]);
++        const double inv_t = 1.0 / static_cast<double>(temperature);
++        double sum = 0.0;
++        for (int i = 0; i < K; ++i) {
++            const double pv = exp((static_cast<double>(tv[i]) - mx) * inv_t);
++            s_p[i] = pv;
++            sum += pv;
++        }
++        for (int i = 0; i < K; ++i) s_p[i] /= sum;
++
++        int keep = K;
++        if (min_p > 0.0f) {
++            const double thr = static_cast<double>(min_p) * s_p[0];
++            keep = 1;
++            while (keep < K && s_p[keep] >= thr) ++keep;
++        }
++        if (top_p < 1.0f) {
++            double c = 0.0;
++            int k2 = 0;
++            while (k2 < keep) {
++                c += s_p[k2++];
++                if (c >= static_cast<double>(top_p)) break;
++            }
++            keep = max(1, k2);
++        }
++        double z = 0.0;
++        for (int i = 0; i < keep; ++i) z += s_p[i];
++        if (z <= 0.0) {
++            s_wp.idx[s_wp.n_acc] = cur;
++            s_wp.emitted[s_wp.n_acc] = ti[0];
++            ++s_wp.n_acc;
++            break;
++        }
++        for (int i = 0; i < keep; ++i) s_p[i] /= z;
++
++        // 2. Gather distinct child branches of `cur`
++        int n_ch = 0;
++        for (int j = cur + 1; j < M && n_ch < 8; ++j) {
++            if (tree_par[j] == cur) s_ch[n_ch++] = j;
++        }
++
++        if (n_ch == 0 || s_wp.n_acc + 1 >= emit_lim) {
++            const double r = rdna2_philox_u01(rng_seed, rng_ctr++);
++            double c = 0.0;
++            int32_t chosen = ti[keep - 1];
++            for (int i = 0; i < keep; ++i) {
++                c += s_p[i];
++                if (r <= c) { chosen = ti[i]; break; }
++            }
++            s_wp.idx[s_wp.n_acc] = cur;
++            s_wp.emitted[s_wp.n_acc] = chosen;
++            ++s_wp.n_acc;
++            break;
++        }
++
++        // 3. Exact SpecInfer/Chen sequential multi-branch lossless rejection walk
++        bool accepted_any = false;
++        double rem_mass = 1.0;
++        for (int ci = 0; ci < n_ch; ++ci) {
++            const int cn = s_ch[ci];
++            const int32_t ctok = tree_tok[cn];
++            int pos = -1;
++            for (int i = 0; i < keep; ++i) {
++                if (ti[i] == ctok) { pos = i; break; }
++            }
++            const double pc = (pos >= 0) ? s_p[pos] : 0.0;
++            if (pc > 0.0 && rem_mass > 0.0) {
++                const double acc_p = (pc >= rem_mass) ? 1.0 : (pc / rem_mass);
++                const double u = rdna2_philox_u01(rng_seed, rng_ctr++);
++                if (u < acc_p) {
++                    s_wp.idx[s_wp.n_acc] = cur;
++                    s_wp.emitted[s_wp.n_acc] = ctok;
++                    ++s_wp.n_acc;
++                    cur = cn;
++                    accepted_any = true;
++                    break;
++                }
++                s_p[pos] = 0.0;
++                rem_mass -= pc;
++            }
++        }
++        if (!accepted_any) {
++            double z_rem = 0.0;
++            for (int i = 0; i < keep; ++i) z_rem += s_p[i];
++            int32_t chosen = ti[0];
++            if (z_rem > 0.0) {
++                const double r = rdna2_philox_u01(rng_seed, rng_ctr++) * z_rem;
++                double c = 0.0;
++                for (int i = 0; i < keep; ++i) {
++                    if (s_p[i] <= 0.0) continue;
++                    chosen = ti[i];
++                    c += s_p[i];
++                    if (r <= c) break;
++                }
++            }
++            s_wp.idx[s_wp.n_acc] = cur;
++            s_wp.emitted[s_wp.n_acc] = chosen;
++            ++s_wp.n_acc;
++            break;
++        }
++    }
++    *out_wp = s_wp;
++#else
++    (void)top_val; (void)top_idx; (void)top_fin; (void)tree_tok; (void)tree_par;
++    (void)temperature; (void)top_k; (void)top_p; (void)min_p; (void)rng_seed; (void)rng_offset;
++    (void)M; (void)V; (void)max_emit; (void)out_wp;
++#endif
++}
++
+ }  // namespace strata::inkling2::hip::rdna2
+diff --git a/engine/src/inkling2/hip/ink_hip_tree.hip.h b/engine/src/inkling2/hip/ink_hip_tree.hip.h
+index 8e8340900..e7f7e760c 100644
+--- a/engine/src/inkling2/hip/ink_hip_tree.hip.h
++++ b/engine/src/inkling2/hip/ink_hip_tree.hip.h
+@@ -877,6 +877,135 @@ __global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part(
+     }
+ }
+ 
++// FP8_E4M3 paged-KV counterpart of k3_flash_tree_splitkv_part (KSPLITS = 4, 8 waves/CTA -> 8x parallelism vs k3_flash_swa_gqa_tree<true>).
++// Grid: (n_q_heads, M, 4), Block: 256; Stage 2 is k3_flash_splitkv_reduce<4>.
++__global__ void __launch_bounds__(256) k3_flash_tree_splitkv_part_fp8(
++    const float* __restrict__ Q,
++    const float* __restrict__ rel_bias,
++    const float* __restrict__ sink_logit,
++    const TreeMetaDev* __restrict__ tmeta,
++    const int32_t* __restrict__ pos,
++    const int32_t* __restrict__ page_table,
++    int max_pages_per_slot,
++    const void* __restrict__ k_pool,
++    const void* __restrict__ v_pool,
++    const float* __restrict__ k_scales,
++    const float* __restrict__ v_scales,
++    const half_t* __restrict__ tree_k,
++    const half_t* __restrict__ tree_v,
++    float* __restrict__ partials,           // [M, n_q_heads, 4, 130]
++    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
++    constexpr int KSPLITS = 4;
++    const int wave = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int qh = blockIdx.x;
++    const int m = blockIdx.y;
++    const int sp = blockIdx.z;
++    if (qh >= n_q_heads || m >= M || sp >= KSPLITS) return;
++
++    __shared__ int s_anc[kTreeMaxM];
++    const int base_pos = tmeta->base_pos;
++    const int cur_pos = pos[m];
++    if (threadIdx.x < kTreeMaxM) {
++        int found = -1;
++        const int t = threadIdx.x;
++        const uint32_t tmask = tmeta->mask[m];
++        for (int j = 0; j < M; ++j) {
++            if (((tmask >> j) & 1u) && pos[j] - base_pos == t) found = j;
++        }
++        s_anc[t] = found;
++    }
++    __syncthreads();
++
++    const int d0 = lane * 4;
++    const int kvh = qh / (n_q_heads / n_kv_heads);
++    const int slot = tmeta->slot;
++    const int k_start = (swa_window > 0 && cur_pos >= swa_window) ? (cur_pos - swa_window + 1) : 0;
++    const int total_kv = cur_pos - k_start + 1;
++    const int chunk = (total_kv + KSPLITS - 1) / KSPLITS;
++    const int sp_beg = k_start + sp * chunk;
++    const int sp_end = min(cur_pos + 1, sp_beg + chunk);
++
++    const float scale = rsqrtf(128.0f);
++    const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0);
++    const float q0 = qv.x * scale, q1 = qv.y * scale, q2 = qv.z * scale, q3 = qv.w * scale;
++
++    float max_l = (sp == 0 && wave == 0 && sink_logit) ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
++    float sum_exp = (sp == 0 && wave == 0 && sink_logit) ? 1.0f : 0.0f;
++    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
++
++    const int elems = n_kv_heads * 128;
++    const int kv_off = kvh * 128 + d0;
++    const float* rb_row = rel_bias ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
++    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
++
++    for (int kp = sp_beg + wave; kp < sp_end; kp += 8) {
++        float k0, k1, k2, k3, v0, v1, v2, v3;
++        if (kp < base_pos) {
++            const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
++            const int phys = pt_row[ring_p >> 6];
++            const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
++            const size_t base = tok_base * elems + kv_off;
++            const float ks = k_scales ? k_scales[tok_base] : 1.0f;
++            const float vs = v_scales ? v_scales[tok_base] : 1.0f;
++            const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
++            const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
++            e4m3fn_x4_to_f32(kw, ks, k0, k1, k2, k3);
++            e4m3fn_x4_to_f32(vw, vs, v0, v1, v2, v3);
++        } else {
++            const int j = s_anc[kp - base_pos];
++            if (j < 0) continue;
++            const size_t tbase = static_cast<size_t>(j) * elems + kv_off;
++            const uint2 kw = *reinterpret_cast<const uint2*>(tree_k + tbase);
++            const uint2 vw = *reinterpret_cast<const uint2*>(tree_v + tbase);
++            h2_unpack(kw.x, k0, k1); h2_unpack(kw.y, k2, k3);
++            h2_unpack(vw.x, v0, v1); h2_unpack(vw.y, v2, v3);
++        }
++
++        float sc = wave32_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
++        const int dist = cur_pos - kp;
++        if (rb_row && dist < max_rel) sc += rb_row[dist];
++
++        const float new_max = fmaxf(max_l, sc);
++        const float alpha = __expf(max_l - new_max);
++        const float beta = __expf(sc - new_max);
++        o0 = fmaf(o0, alpha, beta * v0);
++        o1 = fmaf(o1, alpha, beta * v1);
++        o2 = fmaf(o2, alpha, beta * v2);
++        o3 = fmaf(o3, alpha, beta * v3);
++        sum_exp = fmaf(sum_exp, alpha, beta);
++        max_l = new_max;
++    }
++
++    __shared__ float s_max[8];
++    __shared__ float s_sum[8];
++    __shared__ alignas(16) float4 s_o[8][32];
++    if (lane == 0) { s_max[wave] = max_l; s_sum[wave] = sum_exp; }
++    s_o[wave][lane] = make_float4(o0, o1, o2, o3);
++    __syncthreads();
++
++    if (wave == 0) {
++        float gmax = -1e30f;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) gmax = fmaxf(gmax, s_max[w]);
++        float tot_s = 0.0f;
++        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) {
++            if (s_sum[w] > 0.0f) {
++                const float wt = __expf(s_max[w] - gmax);
++                tot_s += wt * s_sum[w];
++                const float4 p = s_o[w][lane];
++                r0 = fmaf(wt, p.x, r0); r1 = fmaf(wt, p.y, r1);
++                r2 = fmaf(wt, p.z, r2); r3 = fmaf(wt, p.w, r3);
++            }
++        }
++        float* dst = partials + ((static_cast<size_t>(m) * n_q_heads + qh) * KSPLITS + sp) * 130;
++        *reinterpret_cast<float4*>(dst + d0) = make_float4(r0, r1, r2, r3);
++        if (lane == 0) { dst[128] = gmax; dst[129] = tot_s; }
++    }
++}
++
+ // =================================================================================================
+ // 3. Zero-Logits-D2H Batched Unembed Greedy Argmax (M <= 16 in ONE Read of W_unemb -> 64 B D2H!)
+ // =================================================================================================
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 5ebf266ce..4c0c076be 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -14552,7 +14552,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1068,
++     "line": 1069,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14585,7 +14585,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1083,
++     "line": 1084,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14882,31 +14882,31 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9741,
++     "line": 10027,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9943,
++     "line": 10229,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10974,
++     "line": 11260,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13280,
++     "line": 13603,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13720,
++     "line": 14053,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14939,13 +14939,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4009,
++     "line": 4010,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4009,
++     "line": 4010,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15123,13 +15123,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 988,
++     "line": 989,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 988,
++     "line": 989,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15204,7 +15204,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1089,
++     "line": 1090,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15237,25 +15237,25 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4215,
++     "line": 4216,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4215,
++     "line": 4216,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8868,
++     "line": 9154,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8868,
++     "line": 9154,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15590,49 +15590,49 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4216,
++     "line": 4217,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4216,
++     "line": 4217,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5875,
++     "line": 6157,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5875,
++     "line": 6157,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12650,
++     "line": 12966,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12650,
++     "line": 12966,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 14430,
++     "line": 14773,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 14430,
++     "line": 14773,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21344,7 +21344,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16011,
++     "line": 16364,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21485,7 +21485,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1002,
++     "line": 1003,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21718,37 +21718,49 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3942,
++     "line": 3943,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3942,
++     "line": 3943,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5151,
++     "line": 5152,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5151,
++     "line": 5152,
++     "backend": "hip",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 5546,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5545,
++     "line": 5546,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5545,
++     "line": 5843,
++     "backend": "hip",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 5843,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21821,7 +21833,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2037,
++     "line": 2038,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21928,19 +21940,25 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3904,
++     "line": 3905,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5461,
++     "line": 5462,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5765,
++     "line": 5766,
++     "backend": "hip",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 6047,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21973,7 +21991,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16050,
++     "line": 16405,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22006,7 +22024,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8995,
++     "line": 9281,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22072,7 +22090,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3804,
++     "line": 3805,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22124,13 +22142,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4217,
++     "line": 4218,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4217,
++     "line": 4218,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22163,7 +22181,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3797,
++     "line": 3798,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22301,7 +22319,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16051,
++     "line": 16406,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22646,7 +22664,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1055,
++     "line": 1056,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22755,13 +22773,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1982,
++     "line": 1983,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1982,
++     "line": 1983,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22900,7 +22918,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1056,
++     "line": 1057,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -23357,7 +23375,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2675,
++     "line": 2676,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -23993,7 +24011,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 843,
++     "line": 844,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24026,7 +24044,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15947,
++     "line": 16300,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24496,7 +24514,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2138,
++     "line": 2139,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24565,25 +24583,25 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1993,
++     "line": 1994,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1993,
++     "line": 1994,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2446,
++     "line": 2447,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2446,
++     "line": 2447,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24902,7 +24920,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7229,
++     "line": 7515,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24935,7 +24953,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7225,
++     "line": 7511,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25001,7 +25019,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7233,
++     "line": 7519,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25034,7 +25052,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 897,
++     "line": 898,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+@@ -25075,13 +25093,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 893,
++     "line": 894,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 929,
++     "line": 930,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+@@ -25155,7 +25173,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5126,
++     "line": 5127,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25221,7 +25239,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5089,
++     "line": 5090,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25254,7 +25272,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5093,
++     "line": 5094,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25287,7 +25305,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5134,
++     "line": 5135,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25320,7 +25338,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5186,
++     "line": 5187,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25353,7 +25371,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5130,
++     "line": 5131,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25386,7 +25404,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5182,
++     "line": 5183,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25643,7 +25661,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3844,
++     "line": 3845,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25676,13 +25694,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15749,
++     "line": 16099,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15755,
++     "line": 16105,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25748,7 +25766,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9944,
++     "line": 10230,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -25847,7 +25865,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8875,
++     "line": 9161,
+      "backend": "hip",
+      "fn": "parse_env_int"
+     }
+@@ -25880,7 +25898,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2867,
++     "line": 2868,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26012,7 +26030,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4214,
++     "line": 4215,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26210,7 +26228,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1546,
++     "line": 1547,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26375,7 +26393,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12685,
++     "line": 13008,
+      "backend": "hip",
+      "fn": "parse_env_int"
+     }
+@@ -26441,7 +26459,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10975,
++     "line": 11261,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26507,13 +26525,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10976,
++     "line": 11262,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13721,
++     "line": 14054,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26579,7 +26597,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1076,
++     "line": 1077,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26607,7 +26625,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16032,
++     "line": 16385,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26635,7 +26653,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16039,
++     "line": 16392,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26655,6 +26673,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_RDNA2_SAMPLED_SPEC",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 16394,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "RDNA2 on-GPU lossless sampled DFlash 2 tree verification for temperature > 0 (=1 default on tier>=2, =0 rolls back to host verify).",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_RDNA2_SF4_I8",
+    "backends": [
+@@ -26663,7 +26709,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16038,
++     "line": 16391,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26691,7 +26737,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16040,
++     "line": 16393,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26719,7 +26765,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 853,
++     "line": 854,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26783,7 +26829,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16012,
++     "line": 16365,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26824,13 +26870,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1082,
++     "line": 1083,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1082,
++     "line": 1083,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26863,7 +26909,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16015,
++     "line": 16368,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -28796,7 +28842,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15739,
++     "line": 16089,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29073,7 +29119,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1023,
++     "line": 1024,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29166,7 +29212,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 703,
++     "line": 704,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29500,7 +29546,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1224,
++     "line": 1225,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29533,7 +29579,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1222,
++     "line": 1223,
+      "backend": "hip",
+      "fn": "getenv"
+     }

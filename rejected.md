@@ -48,3 +48,13 @@ General lesson for this machine: any setting that takes more RAM away from the p
 | `STRATA_I8_RDNA2_V4` (`TM=15` OWN-I8 tile) | Ran at **0.90–0.95×** of `P5` (`STRATA_I8_RDNA2_P5=1` `TM=10/12/13`). Kept `0`. |
 | `STRATA_QSA_RDNA2_PROMPT=1` + `STRATA_EXP_RDNA2_MT=1` as global defaults | Improved sparse masked synthetic QSA (`1.51×`), uniform `T=5,6` expert groups (`1.16–1.20×`), and buffered `DFlash2` (`+1.65%` / `+4.72%`), but regressed `EXACT/MTP6` 16K prefill by **+5.11%** (`12.179 → 12.801 s`), decode by **-4.12%**, and raised 16K held-out PPL by **+1.23%** (up to `+3.70%` on English 16K). Kept default `0`. |
 | `STRATA_PF_V4_DMA_RING` | Did not beat `STRATA_PF_P5_STAGE=1` on real 16K prefill. Kept `0`. |
+
+## 2026-12-04 Inkling-2-Mini (`strata-inkling`, RX 6900 XT 16 GiB) — Disproved & Removed
+
+| Candidate | Measured Result | Why It Lost on `gfx1030` |
+|---|---|---|
+| `Q8ROW_32K` (`32 KiB` XOR-swizzled `Q8_row` GEMM, `125 VGPR`) | `-2.1%` 2K prefill (`1,998 → 1,957 t/s`) | Splitting `4× ds_read_b128` into `16× ds_read_b32` + XOR index math outweighed LDS savings under `128 KiB/WGP`. Removed. |
+| `SF4_BM32` (`BM32×BN64` grouped SF4 MoE, `77 VGPR`, `7.8 KiB` LDS) | `-21.7%` 2K prefill (`1,998 → 1,565 t/s`; MoE `150.1 → 217.2 ms`) | `gfx1030` physical VGPR pool is `1,024/SIMD32` (not `256`); halving the tile doubled `X` reads and caused hot-expert weight re-reads. Double-buffered `BM64×BN128` (`196 VGPR`, `0 spill`) won instead. Removed. |
+| `Active Q8_16` compacted verify (`B = 5..16`, `45–73 VGPR`) | `+4.1%` vs legacy FP16 active (`73.7 → 76.7 t/s`), but lost to default `EXACT_ROWS=1` direct `fdot2` (`77.6 / 79.6 t/s`) | At `B = 7..8` average tokens per active expert is only `1.20×` (`56 / 46.6`), so 6 extra launches + strided loads + 72 barriers outweighed 17% weight deduplication while losing exact-row parity. Removed. |
+| `DF2_CAL` hardcoded `kv_ms = 0.012 * kv_span` | Boosted `t2a_hifi` short to `80.78 t/s`, but regressed `t2c_q8g32` 2K (`72.5 → 53.85 t/s`) | Over-penalized 2K verify steps on `All-SF4`; replaced by lossless `df2_ratio_ = 6.50` default on `tier 3` + 4-split FP8 tree Split-KV. Removed. |
+| RDNA2 `DFlash2` runner-up sibling tree fan-out (`emit_runner_up = true`) | Regressed `t2c_sf4` `short_greedy` (`81.48 → 78.38 t/s`) and `short_t06` (`79.49 → 66.43 t/s`) | On a `128`-expert Top-8 MoE (`4.48 MB/expert × 48 visits`), each extra sibling node expands expert-union GDDR6 bandwidth more than its marginal acceptance value. Pure linear chains win on RDNA2. Disabled. |

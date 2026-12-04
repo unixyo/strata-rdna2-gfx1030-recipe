@@ -1,0 +1,1491 @@
+From dfe1e019f0000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Upstream PR #7335 (Niko1221/Strata) <noreply@github.com>
+Date: Fri, 27 Nov 2026 22:08:21 +0100
+Subject: [PATCH] upstream(pr-7335): strata-inkling HIP RDNA2 rocBLAS prompt route & tiled attention
+
+Squashed diff of open upstream PR #7335 (commit 83f5ccaea, head pr/ink-rdna2-prompt)
+applied onto Strata v0.2.24 (70ac2f246) as the base for patches 0001..0004.
+---
+ docs/AMD_HIP.md                                 |  37 +++
+ docs/SETTINGS.md                                |  10 +-
+ engine/src/inkling2/hip/ink_hip_backend.hip.cpp | 352 ++++++++++++++++++++----
+ engine/src/inkling2/hip/ink_hip_blaslt.hpp      |  90 +++++-
+ engine/src/inkling2/hip/ink_hip_codecs.hip.h    |  67 ++++-
+ engine/src/inkling2/hip/ink_hip_ops.hip.h       | 140 ++++++++++
+ terminal/data/settings-register.json            | 326 ++++++++++++++++++++++
+ 7 files changed, 957 insertions(+), 65 deletions(-)
+
+diff --git a/docs/AMD_HIP.md b/docs/AMD_HIP.md
+index ab3fb7f4b..3eb839bb8 100644
+--- a/docs/AMD_HIP.md
++++ b/docs/AMD_HIP.md
+@@ -564,6 +564,43 @@ On a 16 GB card keep the defaults for `--pcie-frac` and `--adapt-every`; the 790
+ 
+ The 16 GB card holds 6,310 expert slots at 16K context and 5,247 at 131,072.
+ 
++### Inkling-2-Mini on RDNA2 (strata-inkling)
++
++hipBLASLt has no gfx1030 kernels and RDNA2 has no WMMA, so `strata-inkling` used to run prompt chunks on its generic kernels
++(about 200 tok/s on an RX 6900 XT). On RDNA2 the HIP backend now loads rocBLAS instead: prompt chunks of 64 tokens or more run their
++dense projections and experts as FP16-in / FP16-out rocBLAS GEMMs with FP32 accumulation (the gfx103x Tensile kernels are 1.6x to
++5x faster with FP16 output than with FP32 output), experts with fewer than 16 rows run in two grouped native launches, and the
++prompt attention shares 32-key K/V tiles across 8 queries (`k3_flash_swa_gqa_qtile`, fdot2). Decode is unchanged, apart from 16
++KV splits per head above 8K context.
++
++> **Measured on:** RX 6900 XT 16 GB (gfx1030), Ryzen 9 5950X, 62 GB DDR4-3600, Arch Linux, ROCm 7.2.4, Inkling-2-Mini SQ-15,
++> `--vram-experts-gb 9.79 --ram-experts-gb 2.40`, engine `--bench` (2,048-token prompt) and `--kld-eval` against `--dump-ref --cpu`
++> on 2,048 tokens of real text.
++
++| Path | Prompt (2K) | Decode | KLD vs CPU FP32 | PPL (CPU 4.994) |
++| --- | ---: | ---: | ---: | ---: |
++| Generic kernels (`STRATA_INK_ROCBLAS=0 STRATA_INK_ATTN_TILED=0`) | 264 tok/s | 38.3 | 0.0046 | 4.986 |
++| rocBLAS + tiled attention (default on RDNA2) | 765 tok/s | 39.4 | 0.0042 | 5.011 |
++| the same with `--chunk 1024` and `STRATA_INK_PIN_CORE=1` | 1,048 tok/s | 43.8 | 0.0042 | 5.024 |
++
++`--ring-check 64` passes at `--chunk 512` and `--chunk 1024` (median KL 0.0005). On a 16 GB card the experts in VRAM decide
++decode speed: moving 1.1 GB of experts to RAM cost about 25% decode, so prefer a shorter context over fewer VRAM experts.
++
++The DFlash 2 drafter pays off on top of this. It takes about 0.8 GiB of the card (414 MiB of drafter plus scratch), so on a 16 GB card
++move about 0.3 GB of experts to RAM for it. With 10.0 GB of VRAM experts, 64K context, FP8 KV and `--chunk 1024`, it decoded 400-token
++answers at 72.7 tok/s for code (46.7 without, 78% of drafts accepted), 74.3 for JSON (48.0, 83%) and 57.4 for chat (51.5, 60%), and 38-42
++tok/s after a 64K prompt (33.7). The whole card peaked at 15.49 GiB, the desktop's 477 MiB included.
++
++| Switch | Effect |
++| --- | --- |
++| `STRATA_INK_ROCBLAS=0` | Keeps the generic kernels for prompt chunks (the way back) |
++| `STRATA_INK_ROCBLAS_DENSE=0` | Keeps the BF16 route for the dense projections only |
++| `STRATA_INK_ATTN_TILED=0` | Keeps `k3_flash_swa_gqa` for prompt attention |
++| `STRATA_INK_PIN_CORE=1` | Loads every expert of the looped core layers into VRAM first, so 36 of 48 visits per token skip the host sync of the hybrid decode path (decode 37.8 -> 41.2 tok/s at 9.79 GB of VRAM experts) |
++| `STRATA_INK_KEEP_CHUNK=1` | Keeps the configured `--chunk` when less than 2.5 GiB is free after load (otherwise capped to 512) |
++| `STRATA_INK_DEC_SPLITS=4/16/32` | KV splits per head of the decode attention (default 16 on RDNA2 above 8K context, else 4) |
++| `STRATA_INK_MOE_PROF=1` | One `[MOE-PROF]` line per prompt chunk: unpack, GEMM, SITU, RAM-expert waits, sync gap |
++
+ Other gfx103x and RDNA2-adjacent cards (community reports):
+ 
+ | Card | Report |
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 2fe687581..aaf5d512d 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
+ A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
+ puts it in the model's run configuration.
+ 
+-## Switches you can turn on (453)
++## Switches you can turn on (456)
+ 
+ Off unless you set them. The last column says where each one is described.
+ 
+@@ -133,12 +133,14 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_INK_ATTN_PROBE_MAXREC` | number | NVIDIA and AMD | - |
+ | `STRATA_INK_ATTN_PROBE_MINCTX` | number | NVIDIA and AMD | - |
+ | `STRATA_INK_ATTN_PROBE_NEEDLE` | on / off | NVIDIA and AMD | - |
++| `STRATA_INK_DEC_SPLITS` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
+ | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_INK_ELASTIC_1M` | text | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
+ | `STRATA_INK_FAST_KERNELS` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_INTELARC` | text | Intel Arc | - |
+ | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
++| `STRATA_INK_KEEP_CHUNK` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
+ | `STRATA_INK_KV_K8V4` | on / off | NVIDIA and AMD | - |
+ | `STRATA_INK_KV_PREALLOC` | on / off | NVIDIA and AMD | [INKLING_KV.md](INKLING_KV.md) |
+@@ -149,6 +151,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_INK_M5MAX_EXACT` | on / off | Mac | - |
+ | `STRATA_INK_MAX_PREFILL_CHUNK` | number | AMD | - |
+ | `STRATA_INK_NUMA` | on / off | NVIDIA and AMD | - |
++| `STRATA_INK_PIN_CORE` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_PREFILL_CAP` | number | NVIDIA and AMD | - |
+ | `STRATA_INK_R9700` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_R9700_ASYNC_CKPT` | text | AMD | - |
+@@ -470,7 +473,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ 
+-## Switches that go back to earlier behaviour (142)
++## Switches that go back to earlier behaviour (145)
+ 
+ These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
+ version made it the default.
+@@ -511,6 +514,7 @@ version made it the default.
+ | `STRATA_IL_PAD` | number | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | - | - |
+ | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | - | - |
++| `STRATA_INK_ATTN_TILED` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_EXACT_GRAPH` | on / off | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_EXACT_ROWS` | on / off | AMD | v0.2.21 | - |
+@@ -531,6 +535,8 @@ version made it the default.
+ | `STRATA_INK_PROMOTE_ASYNC` | text | AMD | v0.2.21 | - |
+ | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
++| `STRATA_INK_ROCBLAS` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
++| `STRATA_INK_ROCBLAS_DENSE` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_RTX5060TI` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+ | `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+ | `STRATA_INK_RTX5090` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+diff --git a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+index bbe719c78..0b10481cd 100644
+--- a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
++++ b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+@@ -33,6 +33,8 @@
+ #include "strata/platform/numa_balancing.hpp"
+ #endif
+ 
++#include <array>
++#include <type_traits>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -961,6 +963,8 @@ public:
+                                                                       !opts.kv_dtype_auto, kv_why).c_str());
+         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
+         max_ctx_ = std::max(256, opts.max_ctx);
++        dec_splits_ = (mem_info_.gen == AmdGen::Rdna2 && max_ctx_ > 8192) ? 16 : 4;   // 16 measured on RDNA2 only
++        if (const char* e = std::getenv("STRATA_INK_DEC_SPLITS")) { const int v = std::atoi(e); if (v == 4 || v == 16 || v == 32) dec_splits_ = v; }
+         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
+         // ring of exactly swa_win positions lets a later token of the same batch overwrite a key that an earlier
+         // query of that batch still needs (ring slot (p - swa_win + j) % swa_win == (p + j) % swa_win).
+@@ -1016,10 +1020,13 @@ public:
+         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
+             const int v = std::atoi(ev);
+             if (v >= 1) blaslt_min_m_ = v;
++        } else if (blaslt_.is_rocblas()) {
++            blaslt_min_m_ = 64;   // RDNA2 rocBLAS: prompt chunks only; decode and verify keep the graph-captured native kernels
+         }
+         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
+         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
+-        blaslt_moe_min_b_ = 999999;
++        blaslt_moe_min_b_ = blaslt_.is_rocblas() ? 64 : 999999;
++        moe_y_f16_ = blaslt_.is_rocblas() && !ep2_active_ && !(std::getenv("STRATA_INK_ROCBLAS_F32OUT") && std::getenv("STRATA_INK_ROCBLAS_F32OUT")[0] == '1');   // RDNA2 has no grouped WMMA MoE: unpack-once + rocBLAS for prompt chunks
+         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
+             const int v = std::atoi(ev);
+             if (v >= 16) blaslt_moe_min_b_ = v;
+@@ -1860,7 +1867,17 @@ public:
+         }
+         size_t ram_bytes = 0;
+ 
+-        for (uint16_t idx : model.vram_load_order) {
++        // STRATA_INK_PIN_CORE=1: all experts of the looped core layers first (they run num_passes times per token), then the
++        // rest in the pack's order. A layer with every expert in VRAM takes the zero-sync GPU decode path; the pack's
++        // order spreads the hottest experts over every layer, so with a partial budget every visit syncs with the host.
++        std::vector<uint16_t> load_order(model.vram_load_order.begin(), model.vram_load_order.end());
++        if (const char* e = std::getenv("STRATA_INK_PIN_CORE"); e && e[0] == '1') {
++            std::stable_partition(load_order.begin(), load_order.end(), [&](uint16_t idx) {
++                const int il = static_cast<int>(idx) / c_.n_experts;
++                return il >= c_.core_start && il < c_.core_end;
++            });
++        }
++        for (uint16_t idx : load_order) {
+             if (idx >= n_dir) continue;
+             const size_t sz = dir[idx].body_bytes;
+             const size_t aligned = (sz + 63u) & ~size_t(63u);
+@@ -2341,7 +2358,9 @@ public:
+                     || (post_tot <= (17ULL << 30) && post_free < (4096ULL << 20))
+ #endif
+                     ;
+-                if (tight_vram) {
++                // STRATA_INK_KEEP_CHUNK=1: keep the configured chunk on a tight card (the caller measured the peak with it)
++                const bool keep_chunk = [] { const char* e = std::getenv("STRATA_INK_KEEP_CHUNK"); return e && e[0] == '1'; }();
++                if (tight_vram && !keep_chunk) {
+                     const int tight_chunk = (post_free < (1536ULL << 20)) ? 256 : 512;
+                     if (guard_.max_prefill_chunk > tight_chunk) {
+                         guard_.max_prefill_chunk = tight_chunk;
+@@ -7076,6 +7095,23 @@ private:
+                 return;
+             }
+         }
++        // RDNA2 rocBLAS: BF16 GEMMs run ~6.7 TFLOPS there, FP16-in/FP16-out up to 40: widen W to FP16 per call (N*K*4 bytes of
++        // traffic), X straight from FP32 to FP16, one FP16 GEMM, widen Y (+ bias). STRATA_INK_ROCBLAS_DENSE=0 keeps BF16.
++        if (dense_f16_ && blaslt_.is_rocblas() && M >= blaslt_min_m_ && N >= 64 && K >= 64 && (static_cast<size_t>(N) * K) % 4 == 0) {
++            const size_t nw = static_cast<size_t>(N) * K, nx = static_cast<size_t>(M) * K, ny = static_cast<size_t>(M) * N;
++            auto grow = [&](GpuBuffer& b, size_t bytes) { if (b.bytes < bytes) { free_gpu_buffer(b); (void)alloc_gpu_buffer(b, bytes, mem_info_.is_uma); } return b.bytes >= bytes; };
++            if (grow(dense_w16_, nw * 2) && grow(dense_x16_, nx * 2) && grow(dense_y16_, ny * 2)) {
++                half_t* w16 = reinterpret_cast<half_t*>(dense_w16_.dev_ptr);
++                half_t* x16 = reinterpret_cast<half_t*>(dense_x16_.dev_ptr);
++                half_t* y16 = reinterpret_cast<half_t*>(dense_y16_.dev_ptr);
++                k_bf16_to_f16_vec4<<<static_cast<unsigned>((nw / 4 + 255) / 256), 256, 0, stream_>>>(W, w16, nw / 4);
++                k_f32_to_f16<<<static_cast<unsigned>((nx + 255) / 256), 256, 0, stream_>>>(X, x16, static_cast<int>(nx));
++                if (blaslt_.gemm_f16_f16(w16, x16, y16, M, N, K, stream_, 1.0f)) {
++                    k_f16_to_f32_bias<<<static_cast<unsigned>((ny + 255) / 256), 256, 0, stream_>>>(y16, bias, Y, M, N);
++                    return;
++                }
++            }
++        }
+         if (blaslt_.ready() && M >= blaslt_min_m_ && N >= 64 && K >= 64) {
+             const size_t need = static_cast<size_t>(M) * K * sizeof(uint16_t);
+             if (sc_x_bf16_.bytes >= need) {
+@@ -7122,13 +7158,18 @@ private:
+         const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
+         float sf4_w13_outer, float sf4_w2_outer,
+         const half_t* x_in_f16, float* gu_buf, half_t* act_buf, float* y_out_f32,
+-        int m_e, int max_gu_rows, int D, int inter) {
++        int m_e, int max_gu_rows, int D, int inter, half_t* y_out_f16 = nullptr) {
++        // y_out_f16 != nullptr (RDNA2 rocBLAS route): both GEMMs write FP16, SITU and the bucket reduce read FP16.
+         half_t* w13_f16 = reinterpret_cast<half_t*>(d_exp_w13_f16_.dev_ptr);
+         half_t* w2_f16  = reinterpret_cast<half_t*>(d_exp_w2_f16_.dev_ptr);
+         const int n13 = 2 * inter;
+         const int chunk_cap = std::max(1, max_gu_rows);
+ 
+         // 1. Unpack w13 [2*inter, D] ONCE -> L3/MALL-resident 11.8 MB FP16 buffer -> chunked hipBLASLt FP16 GEMM + SITU!
++        const bool mp = moe_prof_.armed;
++        if (mp) { ++moe_prof_.calls; moe_prof_.rows += m_e; }
++        size_t mp_a = mp ? moe_prof_.mark(stream_) : 0;
++        if (mp && moe_prof_.gap_open != static_cast<size_t>(-1)) { moe_prof_.seg(5, moe_prof_.gap_open, mp_a); moe_prof_.gap_open = static_cast<size_t>(-1); }
+         float alpha13 = 1.0f;
+         if (gu_code == CODE_SF4) {
+             const uint8_t* p = body_dev + 16;
+@@ -7145,6 +7186,7 @@ private:
+             const uint8_t* gu_ptr = body_dev + static_cast<size_t>(inter) * 2;
+             launch_unpack_sk_f16_dispatch(gu_ptr, gu_code, w13_f16, n13, D, stream_);
+         }
++        if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(1, mp_a, b); mp_a = b; }
+         const half_t* sq_dn = (dn_code != CODE_SF4 && dn_code != CODE_MX8 && dn_code != CODE_GGUF_RAW)
+             ? reinterpret_cast<const half_t*>(body_dev) : nullptr;
+         // Slice m_e by chunk_cap so gu_buf [max_gu_rows, 2*inter] NEVER overflows when m_e > B (#6580)!
+@@ -7152,7 +7194,14 @@ private:
+             const int cur_m = std::min(chunk_cap, m_e - off);
+             const half_t* x_sub = x_in_f16 + static_cast<size_t>(off) * D;
+             half_t* act_sub = act_buf + static_cast<size_t>(off) * inter;
+-            if (!blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
++            if (y_out_f16 && blaslt_.gemm_f16_f16(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
++                if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(2, mp_a, b); mp_a = b; }
++                k_situ_interleaved_sq<half_t><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
++                    reinterpret_cast<const half_t*>(gu_buf), sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
++                if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(3, mp_a, b); mp_a = b; }
++                continue;
++            }
++            if (y_out_f16 || !blaslt_.gemm_f16_f32(w13_f16, x_sub, gu_buf, cur_m, n13, D, stream_, alpha13)) {
+                 if (gu_code == CODE_SF4) {
+                     const uint8_t* p = body_dev + 16;
+                     launch_sf4_linear(p, p + static_cast<size_t>(n13) * (D >> 1), sf4_w13_outer, x_sub, gu_buf, cur_m, n13, D, mem_info_.gen, stream_, false);
+@@ -7164,9 +7213,11 @@ private:
+                     launch_sk_linear(body_dev + static_cast<size_t>(inter) * 2, gu_code, x_sub, gu_buf, cur_m, n13, D, mem_info_.gen, stream_);
+                 }
+             }
++            if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(2, mp_a, b); mp_a = b; }
+             // 2. Fused SITU + optional S_K sq_xd_dn divide directly on FP32 gu_buf -> FP16 act_sub!
+-            k_situ_interleaved_sq<<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
++            k_situ_interleaved_sq<float><<<(cur_m * inter + 255) / 256, 256, 0, stream_>>>(
+                 gu_buf, sq_dn, act_sub, cur_m, inter, c_.situ_beta, c_.situ_lb);
++            if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(3, mp_a, b); mp_a = b; }
+         }
+ 
+         // 3. Unpack w2 [D, inter] ONCE -> L3/MALL-resident 5.9 MB FP16 buffer -> hipBLASLt FP16 GEMM!
+@@ -7185,7 +7236,32 @@ private:
+         } else {
+             launch_unpack_sk_paired2_f16_dispatch(body_dev + dn_offset, dn_code, w2_f16, D, inter, stream_);
+         }
+-        if (!blaslt_.gemm_f16_f32(w2_f16, act_buf, y_out_f32, m_e, D, inter, stream_, alpha2)) {
++        if (mp) { const size_t b = moe_prof_.mark(stream_); moe_prof_.seg(1, mp_a, b); mp_a = b; }
++        if (y_out_f16) {
++            const bool ok16 = blaslt_.gemm_f16_f16(w2_f16, act_buf, y_out_f16, m_e, D, inter, stream_, alpha2);
++            if (mp) moe_prof_.seg(2, mp_a, moe_prof_.mark(stream_));
++            if (ok16) return;
++            // rocBLAS refused: native FP32 kernels into gu_buf (2*inter >= D columns), narrowed into the FP16 buckets
++            for (int off = 0; off < m_e; off += chunk_cap) {
++                const int cur_m = std::min(chunk_cap, m_e - off);
++                const half_t* a_sub = act_buf + static_cast<size_t>(off) * inter;
++                if (dn_code == CODE_SF4) {
++                    const uint8_t* p = body_dev + dn_offset;
++                    launch_sf4_linear(p, p + static_cast<size_t>(D) * (inter >> 1), sf4_w2_outer, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_, false);
++                } else if (dn_code == CODE_MX8) {
++                    launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * inter, a_sub, gu_buf, cur_m, D, inter, mem_info_.gen, stream_);
++                } else if (dn_code == CODE_GGUF_RAW) {
++                    launch_gguf_linear(body_dev, dn_offset, 0, a_sub, gu_buf, cur_m, D, inter, inter, stream_);
++                } else {
++                    launch_sk_paired2_linear(body_dev + dn_offset, dn_code, reinterpret_cast<const half_t*>(body_dev), a_sub, gu_buf, cur_m, D, inter, stream_);
++                }
++                k_f32_to_f16<<<(cur_m * D + 255) / 256, 256, 0, stream_>>>(gu_buf, y_out_f16 + static_cast<size_t>(off) * D, cur_m * D);
++            }
++            return;
++        }
++        const bool mp_ok2 = blaslt_.gemm_f16_f32(w2_f16, act_buf, y_out_f32, m_e, D, inter, stream_, alpha2);
++        if (mp) moe_prof_.seg(2, mp_a, moe_prof_.mark(stream_));
++        if (!mp_ok2) {
+             if (dn_code == CODE_SF4) {
+                 const uint8_t* p = body_dev + dn_offset;
+                 launch_sf4_linear(p, p + static_cast<size_t>(D) * (inter >> 1), sf4_w2_outer, act_buf, y_out_f32, m_e, D, inter, mem_info_.gen, stream_, false);
+@@ -7199,6 +7275,87 @@ private:
+         }
+     }
+ 
++    // RDNA2 rocBLAS prompt route: run the VRAM experts with 1..min_rows-1 rows in two grouped native launches (FP32 rows into
++    // sc_bucket_y32_), before the per-expert rocBLAS loop. Returns whether expert e was done here (host view of the same rule).
++    std::array<bool, 128> run_small_experts_grouped(int ip, const int32_t* h_off, int32_t* d_off, const int32_t* d_btk,
++                                                    const float* mlpin, half_t* d_act, int B) {
++        std::array<bool, 128> done{};
++        const int D = c_.hidden;
++        bool any = false;
++        for (int e = 0; e < c_.n_experts && e < 128; ++e) {
++            const int m = h_off[e + 1] - h_off[e];
++            done[e] = m > 0 && m < rocblas_min_rows_ && h_layer_exps_[ip][e].body != nullptr;
++            any = any || done[e];
++        }
++        auto* d_small = reinterpret_cast<GpuExpertDesc*>(sc_small_exps_.dev_ptr);
++        k_moe_small_descs<<<1, 128, 0, stream_>>>(reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr), d_off, d_small, rocblas_min_rows_);
++        if (!any) return done;
++        half_t* mlpf16 = reinterpret_cast<half_t*>(sc_mlp_f16_.dev_ptr);
++        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
++        k_moe_grouped_w13_situ<<<dim3((c_.inter + 3) / 4, c_.n_experts), 256, 0, stream_>>>(
++            d_small, d_off, d_btk, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
++        k_moe_grouped_w2<<<dim3((D + 7) / 8, c_.n_experts), 256, 0, stream_>>>(
++            d_small, d_off, d_act, reinterpret_cast<float*>(sc_bucket_y32_.dev_ptr), D, c_.inter);
++        return done;
++    }
++
++    void reduce_buckets_f16_route(const float* d_by, const int32_t* d_s2b, const int32_t* tk_i, const float* tk_w, float* moeout, int B) {
++        const int D = c_.hidden;
++        k_moe_reduce_buckets_mixed<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
++            reinterpret_cast<const half_t*>(d_by), reinterpret_cast<const float*>(sc_bucket_y32_.dev_ptr),
++            reinterpret_cast<const GpuExpertDesc*>(sc_small_exps_.dev_ptr), tk_i, d_s2b, tk_w, moeout, B, c_.top_k, D);
++    }
++
++    // CSR expert buckets of a batch. B >= 16: the parallel count/prefix/scatter kernels; the serial single-block builder
++    // loops over all B * top_k pairs per thread. The order inside a bucket differs, the per-row results and the reduce do not.
++    void build_moe_buckets(const int32_t* tk_i, int32_t* d_off, int32_t* d_btk, int32_t* d_s2b, int B) {
++        const int tot_pairs = B * c_.top_k;
++        if (B >= 16) {
++            int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
++            (void)hipMemsetAsync(d_off, 0, 129 * sizeof(int32_t), stream_);
++            k_moe_count_buckets<<<std::min(64, (tot_pairs + 255) / 256), 256, 0, stream_>>>(tk_i, d_off, tot_pairs);
++            k_moe_prefix_buckets<<<1, 128, 0, stream_>>>(d_off, d_off, d_cur);
++            k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
++        } else {
++            k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
++        }
++    }
++
++    // Per-expert native kernels (no FP16 unpack): the hybrid prompt route's path for experts with few rows. y_out is FP32 [m_e, D].
++    void run_single_expert_native(const uint8_t* body_dev, uint8_t gu_code, uint8_t dn_code, uint32_t dn_offset,
++                                  float sf4_w13, float sf4_w2, const half_t* x_slice, float* d_gu, half_t* d_act, float* y_slice, int m_e) {
++        const int D = c_.hidden;
++        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
++                        for (int off = 0; off < m_e; off += sc_moe_gu_cap_) {
++                            const int cur_m = std::min(sc_moe_gu_cap_, m_e - off);
++                            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
++                            float* y_sub = y_slice + static_cast<size_t>(off) * D;
++                            if (gu_code == CODE_SF4) {
++                                const uint8_t* p = body_dev + 16;
++                                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
++                            } else if (gu_code == CODE_MX8) {
++                                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
++                            } else if (gu_code == CODE_GGUF_RAW) {
++                                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
++                            } else {
++                                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, gu_code, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
++                            }
++                            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
++                                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
++                            if (dn_code == CODE_SF4) {
++                                const uint8_t* p = body_dev + dn_offset;
++                                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
++                            } else if (dn_code == CODE_MX8) {
++                                launch_mx8_linear(body_dev + dn_offset, body_dev + dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
++                            } else if (dn_code == CODE_GGUF_RAW) {
++                                launch_gguf_linear(body_dev, dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
++                            } else {
++                                launch_sk_paired2_linear(body_dev + dn_offset, dn_code,
++                                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
++                            }
++                        }
++    }
++
+     void launch_trunk_linear(const std::string& key, const float* X, float* Y, int M, int N, int K) {
+         auto it_bf = trunk_bf16_.find(key);
+         if (it_bf != trunk_bf16_.end()) {
+@@ -7462,7 +7619,7 @@ private:
+             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
+             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
+             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
+-            !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
++            !re(sc_splitkv_part_, std::max(static_cast<size_t>(std::max(std::min(B, 64), 4)) * 32, static_cast<size_t>(std::max(B, 4)) * 4) * c_.n_head * 130 * 4) ||
+             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
+             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
+             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
+@@ -7481,6 +7638,8 @@ private:
+             !re(sc_slotk_bidx_, static_cast<size_t>(B) * c_.top_k * 4) ||
+             !re(sc_bucket_x_f16_, static_cast<size_t>(b_bx16) * c_.top_k * D * sizeof(half_t)) ||
+             !re(sc_bucket_y_, static_cast<size_t>(B) * c_.top_k * D * 4) ||
++            (moe_y_f16_ && !re(sc_bucket_y32_, static_cast<size_t>(B) * c_.top_k * D * 4)) ||
++            (moe_y_f16_ && !re(sc_small_exps_, 128 * sizeof(GpuExpertDesc))) ||
+             !re(sc_moe_out_, static_cast<size_t>(B) * D * 4) || !re(sc_m_sconv_, static_cast<size_t>(B) * D * 4) ||
+             !re(sc_exp_tok_idx_, static_cast<size_t>(moe_gu_cap) * 4) || !re(sc_exp_tok_w_, static_cast<size_t>(moe_gu_cap) * 4) ||
+             !re(sc_h_norm_, static_cast<size_t>(B) * D * 4) ||
+@@ -9443,25 +9602,50 @@ private:
+                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                 }
+-            } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
+-                // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
+-                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
++            } else if (is_contiguous_single_slot && B >= 64 && attn_qtile_ && mem_info_.gen == AmdGen::Rdna2) {
++                // RDNA2 prompt chunks: query-tiled kernel (K/V tiles shared by 8 queries in LDS)
++                const dim3 qgrid(c_.n_head, (B + 7) / 8);
+                 if (is_fp8) {
+-                    k3_flash_splitkv_part<true, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
++                    k3_flash_swa_gqa_qtile<true><<<qgrid, 256, 0, stream_>>>(
++                        q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                         reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
++                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                 } else {
+-                    k3_flash_splitkv_part<false, 4><<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+-                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
++                    k3_flash_swa_gqa_qtile<false><<<qgrid, 256, 0, stream_>>>(
++                        q, gatea, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
+                         reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+-                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
++                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                 }
+-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(
+-                    sp_part, gatea, aout, B, c_.n_head);
++            } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
++                // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
++                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
++                // KV splits per head: fixed per engine (graph capture records the grid), more for long contexts so each
++                // walker covers fewer positions (the per-key reduce + exps are latency-bound)
++                auto launch_splitkv = [&](auto ks_tag) {
++                    constexpr int KS = decltype(ks_tag)::value;
++                    if (is_fp8) {
++                        k3_flash_splitkv_part<true, KS><<<dim3(c_.n_head, B, KS), 256, 0, stream_>>>(
++                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
++                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
++                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
++                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
++                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
++                    } else {
++                        k3_flash_splitkv_part<false, KS><<<dim3(c_.n_head, B, KS), 256, 0, stream_>>>(
++                            q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), pos_dev,
++                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
++                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
++                            sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
++                    }
++                    k3_flash_splitkv_reduce<KS><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
++                };
++                if (B > 64) launch_splitkv(std::integral_constant<int, 4>{});   // the partials hold 32 splits for <= 64 rows only
++                else if (dec_splits_ == 32) launch_splitkv(std::integral_constant<int, 32>{});
++                else if (dec_splits_ == 16) launch_splitkv(std::integral_constant<int, 16>{});
++                else launch_splitkv(std::integral_constant<int, 4>{});
+             } else if (B <= 8 || (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && all_distinct_slots && B <= 64)) {
+                 if (is_fp8) {
+                     k3_flash_swa_gqa_splitkv<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+@@ -9762,6 +9946,8 @@ private:
+             // Fast Path B1 (Hybrid partial-VRAM, B <= 16): Strata Predictive CPU/RAM Hybrid (GPU VRAM+ElasticCache || Spin-Wait CPU Pool + 3x-Loop Async DMA Prefetch!)
+             // Fast Path B2 (Hybrid partial-VRAM, B > 16): Chunked Double-Buffered GPU Matrix-Core Expert Streaming!
+             bool fused_moe_post = false;
++            moe_prof_.armed = moe_prof_.on && B >= 64;
++            const size_t mp_span0 = moe_prof_.armed ? moe_prof_.mark(stream_) : 0;
+             if (ep2_active_) {
+                 // Dual-GPU Expert Parallelism: launch GPU 1 peer experts FIRST, then compute GPU 0 (+ optional hybrid RAM) in parallel!
+                 if (!fused_router_f16) {
+@@ -10055,16 +10241,22 @@ private:
+                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
+                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+ 
+-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
++                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
+                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
+                     mlpin, d_btk, d_bx, B * c_.top_k, D);
+ 
+                 int32_t h_off[129];
++                const auto mp_h0 = std::chrono::steady_clock::now();
++                const size_t mp_g0 = moe_prof_.armed ? moe_prof_.mark(stream_) : 0;
+                 if (!hip_ok(hipMemcpyAsync(h_off, d_off, 129 * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "moe off D2H", err) ||
+                     !hip_ok(hipStreamSynchronize(stream_), "moe off sync", err)) {
+                     return false;
+                 }
++                if (moe_prof_.armed) moe_prof_.host_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mp_h0).count();
++                if (moe_prof_.armed) moe_prof_.gap_open = mp_g0;
+                 const auto& dir = adj_dir_;
++                std::array<bool, 128> small_done{};
++                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr), B);
+                 for (int eid = 0; eid < c_.n_experts; ++eid) {
+                     const int beg = h_off[eid];
+                     const int m_e = h_off[eid + 1] - beg;
+@@ -10081,16 +10273,22 @@ private:
+                                                halo_->slab_arena.h_dev_ptrs[dir_idx] != nullptr)
+                                                   ? halo_->slab_arena.h_dev_ptrs[dir_idx]
+                                                   : (expert_gpu_arena_.dev_ptr + expert_gpu_offset_[dir_idx]);
++                    if (small_done[eid]) continue;
+                     run_single_expert_blaslt(
+                         body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
+                         expert_sf4_outer_[dir_idx].first, expert_sf4_outer_[dir_idx].second,
+                         d_bx + static_cast<size_t>(beg) * D,
+                         d_gu, d_act, d_by + static_cast<size_t>(beg) * D,
+-                        m_e, sc_moe_gu_cap_, D, c_.inter);
++                        m_e, sc_moe_gu_cap_, D, c_.inter,
++                        moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(beg) * D : nullptr);
+                 }
+ 
+-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
++                if (moe_y_f16_) {
++                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
++                } else {
++                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
++                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
++                }
+             } else if (layer_all_gpu_[ip]) {
+                 const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
+@@ -10739,17 +10937,23 @@ private:
+                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
+                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
+ 
+-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
++                build_moe_buckets(tk_i, d_off, d_btk, d_s2b, B);
+                 k_gather_rows_f16<<<(B * c_.top_k * D + 255) / 256, 256, 0, stream_>>>(
+                     mlpin, d_btk, d_bx, B * c_.top_k, D);
+ 
+                 int32_t h_off[129];
++                const auto mp_h0 = std::chrono::steady_clock::now();
++                const size_t mp_g0 = moe_prof_.armed ? moe_prof_.mark(stream_) : 0;
+                 if (!hip_ok(hipMemcpyAsync(h_off, d_off, 129 * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "moe off D2H", err) ||
+                     !hip_ok(hipStreamSynchronize(stream_), "moe off sync", err)) {
+                     return false;
+                 }
++                if (moe_prof_.armed) moe_prof_.host_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mp_h0).count();
++                if (moe_prof_.armed) moe_prof_.gap_open = mp_g0;
+ 
+                 const auto& dir = adj_dir_;
++                std::array<bool, 128> small_done{};
++                if (moe_y_f16_) small_done = run_small_experts_grouped(ip, h_off, d_off, d_btk, mlpin, d_act, B);
+                 struct ActiveExp {
+                     int eid, dir_idx, beg, m_e;
+                     const uint8_t* dev_ptr;
+@@ -10812,39 +11016,21 @@ private:
+                     }
+                     const half_t* x_slice = d_bx + static_cast<size_t>(ae.beg) * D;
+                     float* y_slice = d_by + static_cast<size_t>(ae.beg) * D;
+-                    if (blaslt_.ready() && ae.m_e >= 8 && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
++                    if (blaslt_.ready() && ae.m_e >= (moe_y_f16_ ? rocblas_min_rows_ : 8) && d_exp_w13_f16_.dev_ptr && d_exp_w2_f16_.dev_ptr) {
+                         run_single_expert_blaslt(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset,
+-                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter);
+-                    } else {
+-                        // #6580: Chunk m_e by sc_moe_gu_cap_ so d_gu [sc_moe_gu_cap_, 2*inter] NEVER overflows when m_e > B!
+-                        for (int off = 0; off < ae.m_e; off += sc_moe_gu_cap_) {
+-                            const int cur_m = std::min(sc_moe_gu_cap_, ae.m_e - off);
+-                            const half_t* x_sub = x_slice + static_cast<size_t>(off) * D;
+-                            float* y_sub = y_slice + static_cast<size_t>(off) * D;
+-                            if (ent.gu_code_id == CODE_SF4) {
+-                                const uint8_t* p = body_dev + 16;
+-                                launch_sf4_linear(p, p + static_cast<size_t>(2 * c_.inter) * (D >> 1), sf4_w13, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_, false);
+-                            } else if (ent.gu_code_id == CODE_MX8) {
+-                                launch_mx8_linear(body_dev, body_dev + static_cast<size_t>(2 * c_.inter) * D, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+-                            } else if (ent.gu_code_id == CODE_GGUF_RAW) {
+-                                launch_gguf_linear(body_dev, 0, 1, x_sub, d_gu, cur_m, 2 * c_.inter, D, c_.inter, stream_);
+-                            } else {
+-                                launch_sk_linear(body_dev + static_cast<size_t>(c_.inter) * 2, ent.gu_code_id, x_sub, d_gu, cur_m, 2 * c_.inter, D, mem_info_.gen, stream_);
+-                            }
+-                            k_situ_interleaved<<<(cur_m * c_.inter + 255) / 256, 256, 0, stream_>>>(
+-                                d_gu, d_act, cur_m, c_.inter, c_.situ_beta, c_.situ_lb);
+-                            if (ent.dn_code_id == CODE_SF4) {
+-                                const uint8_t* p = body_dev + ent.dn_offset;
+-                                launch_sf4_linear(p, p + static_cast<size_t>(D) * (c_.inter >> 1), sf4_w2, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_, false);
+-                            } else if (ent.dn_code_id == CODE_MX8) {
+-                                launch_mx8_linear(body_dev + ent.dn_offset, body_dev + ent.dn_offset + static_cast<size_t>(D) * c_.inter, d_act, y_sub, cur_m, D, c_.inter, mem_info_.gen, stream_);
+-                            } else if (ent.dn_code_id == CODE_GGUF_RAW) {
+-                                launch_gguf_linear(body_dev, ent.dn_offset, 0, d_act, y_sub, cur_m, D, c_.inter, c_.inter, stream_);
+-                            } else {
+-                                launch_sk_paired2_linear(body_dev + ent.dn_offset, ent.dn_code_id,
+-                                                         reinterpret_cast<const half_t*>(body_dev), d_act, y_sub, cur_m, D, c_.inter, stream_);
+-                            }
+-                        }
++                                                 sf4_w13, sf4_w2, x_slice, d_gu, d_act, y_slice, ae.m_e, sc_moe_gu_cap_, D, c_.inter,
++                                                 moe_y_f16_ ? reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D : nullptr);
++                    } else if (moe_y_f16_) {
++                        // few rows: the native kernels beat an FP16 unpack of the whole expert; FP32 into the unused upper half of
++                        // the FP16 bucket buffer, then narrowed into the expert's FP16 bucket rows
++                        float* scratch = d_by + static_cast<size_t>(B) * c_.top_k * D / 2;
++                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
++                                                 x_slice, d_gu, d_act, scratch, ae.m_e);
++                        k_f32_to_f16<<<(ae.m_e * D + 255) / 256, 256, 0, stream_>>>(
++                            scratch, reinterpret_cast<half_t*>(d_by) + static_cast<size_t>(ae.beg) * D, ae.m_e * D);
++                    } else {
++                        run_single_expert_native(body_dev, ent.gu_code_id, ent.dn_code_id, ent.dn_offset, sf4_w13, sf4_w2,
++                                                 x_slice, d_gu, d_act, y_slice, ae.m_e);
+                     }
+                     return true;
+                 };
+@@ -10859,6 +11045,7 @@ private:
+                     (void)hipMemsetAsync(d_by, 0, static_cast<size_t>(B) * c_.top_k * D * sizeof(float), stream_);
+                 }
+                 for (const auto& ge : gpu_exps) {
++                    if (small_done[ge.eid]) continue;
+                     if (!exec_one(ge, ge.dev_ptr)) return false;
+                 }
+ 
+@@ -10866,7 +11053,9 @@ private:
+                     const auto& re = ram_exps[ri];
+                     const uint8_t* body_dev = nullptr;
+                     if (hybrid_.active()) {
++                        const size_t mp_w0 = moe_prof_.armed ? moe_prof_.mark(stream_) : 0;
+                         body_dev = hybrid_.wait_prefill_stage(ri, stream_);
++                        if (moe_prof_.armed) moe_prof_.seg(4, mp_w0, moe_prof_.mark(stream_));
+                         if (!exec_one(re, body_dev)) return false;
+                         hybrid_.mark_prefill_compute_done(ri, stream_);
+                         if (ri + 2 < static_cast<int>(ram_exps.size())) {
+@@ -10885,9 +11074,14 @@ private:
+                     (void)hipStreamSynchronize(stream_);
+                 }
+ 
+-                k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+-                    d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
++                if (moe_y_f16_) {
++                    reduce_buckets_f16_route(d_by, d_s2b, tk_i, tk_w, moeout, B);
++                } else {
++                    k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
++                        d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
++                }
+             }
++            if (moe_prof_.armed) moe_prof_.seg(0, mp_span0, moe_prof_.mark(stream_));
+             if (ep2_active_ && !layer_all_ep2_[ip]) {
+                 if (!finish_peer_moe_add(B, moeout, err)) return false;
+             }
+@@ -11204,6 +11398,11 @@ private:
+         }
+ 
+         const bool ok = hip_ok(hipStreamSynchronize(stream_), "forward_batch sync", err);
++        if (moe_prof_.on && B >= 64 && moe_prof_.used > 0) {
++            std::fprintf(stderr, "[MOE-PROF] rocblas host %.1fms over %ld calls\n", blaslt_.host_ms, blaslt_.host_calls);
++            blaslt_.host_ms = 0.0; blaslt_.host_calls = 0;
++            moe_prof_.report(B);
++        }
+         if (prof_on) {
+             double sum = 0.0;
+             for (int i = 0; i < 8; ++i) sum += p_acc[i];
+@@ -14492,6 +14691,7 @@ private:
+         adj_dir_.clear();
+         free_gpu_buffer(expert_gpu_arena_); free_gpu_buffer(d_exp_stage_);
+         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
++        free_gpu_buffer(dense_w16_); free_gpu_buffer(dense_x16_); free_gpu_buffer(dense_y16_); free_gpu_buffer(sc_bucket_y32_); free_gpu_buffer(sc_small_exps_);
+         free_gpu_buffer(d_dspark_state_); free_gpu_buffer(d_dspark_state2_); free_gpu_buffer(d_dspark_latent_);
+         free_gpu_buffer(d_dspark_corr_); free_gpu_buffer(d_dspark_toks_);
+         free_gpu_buffer(d_dspark_blk_v_); free_gpu_buffer(d_dspark_blk_i_);
+@@ -14574,6 +14774,35 @@ private:
+     HipBlasLtRunner blaslt_;
+     HipHybridController hybrid_;
+     HybProf hyb_prof_;
++    // STRATA_INK_MOE_PROF=1: GPU time of the prompt-chunk MoE (B >= 64), split into weight unpack, GEMM, SITU and the rest
++    // (bucket build, the host sync on the bucket offsets, RAM expert DMA waits, reduce), one line per chunk.
++    struct MoeProf {
++        bool on = [] { const char* e = std::getenv("STRATA_INK_MOE_PROF"); return e && e[0] == '1'; }();
++        bool armed = false;
++        std::vector<hipEvent_t> ev;
++        size_t used = 0;
++        std::vector<std::array<size_t, 3>> segs;   // kind, start event, end event
++        double host_sync_ms = 0.0;
++        long calls = 0, rows = 0;
++        size_t gap_open = static_cast<size_t>(-1);   // event before the offsets sync; closed by the next GPU work
++        size_t mark(hipStream_t s) {
++            if (used == ev.size()) { hipEvent_t e{}; (void)hipEventCreate(&e); ev.push_back(e); }
++            (void)hipEventRecord(ev[used], s);
++            return used++;
++        }
++        void seg(int kind, size_t a, size_t b) { segs.push_back({static_cast<size_t>(kind), a, b}); }
++        void report(int B) {
++            double t[6] = {0, 0, 0, 0, 0, 0};
++            for (const auto& g : segs) {
++                float ms = 0.0f;
++                (void)hipEventElapsedTime(&ms, ev[g[1]], ev[g[2]]);
++                t[g[0]] += ms;
++            }
++            std::fprintf(stderr, "[MOE-PROF] B=%d moe=%.1fms | unpack=%.1f gemm=%.1f situ=%.1f ram-wait=%.1f sync-gap=%.1f other=%.1f | host-sync wall %.1fms | %zu events | %ld expert calls, %.1f rows/call\n",
++                         B, t[0], t[1], t[2], t[3], t[4], t[5], t[0] - t[1] - t[2] - t[3] - t[4] - t[5], host_sync_ms, used, calls, calls ? double(rows) / calls : 0.0);
++            used = 0; segs.clear(); host_sync_ms = 0.0; armed = false; calls = 0; rows = 0;
++        }
++    } moe_prof_;
+     int blaslt_min_m_ = 16;
+     // #6671: while a drafter's verify window runs (the tree verify, the chain verify of a recorded single slot), every linear
+     // layer uses the kernels whose row m is the value the one-token step gives (launch_bf16_rows_exact).  STRATA_INK_EXACT_ROWS=0 turns it off.
+@@ -14610,6 +14839,13 @@ private:
+     bool topup_moe_ = false;
+     int topup_maxb_ = 256;
+     bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
++    bool moe_y_f16_ = false;
++    int dec_splits_ = 4;   // split-KV decode attention: KV splits per head (4, 16 or 32)
++    bool attn_qtile_ = [] { const char* e = std::getenv("STRATA_INK_ATTN_TILED"); return !(e && e[0] == '0'); }();
++    bool dense_f16_ = [] { const char* e = std::getenv("STRATA_INK_ROCBLAS_DENSE"); return !(e && e[0] == '0'); }();
++    GpuBuffer dense_w16_, dense_x16_, dense_y16_;   // RDNA2 rocBLAS dense route scratch
++    GpuBuffer sc_bucket_y32_, sc_small_exps_;   // grouped small experts of the RDNA2 rocBLAS route
++    int rocblas_min_rows_ = [] { const char* e = std::getenv("STRATA_INK_ROCBLAS_MIN_ROWS"); return e ? std::max(1, std::atoi(e)) : 16; }();   // RDNA2 rocBLAS prompt route: expert GEMMs write FP16 buckets
+     bool use_i8_moe_wmma_ = true;
+     KvDtype default_kv_dtype_ = KvDtype::FP16;
+     bool has_dspark_ = false;
+diff --git a/engine/src/inkling2/hip/ink_hip_blaslt.hpp b/engine/src/inkling2/hip/ink_hip_blaslt.hpp
+index ab4947c53..e38c0afd3 100644
+--- a/engine/src/inkling2/hip/ink_hip_blaslt.hpp
++++ b/engine/src/inkling2/hip/ink_hip_blaslt.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
++#include <chrono>
+ #include <unordered_map>
+ 
+ #ifdef _WIN32
+@@ -22,6 +23,11 @@
+ 
+ namespace strata::inkling2::hip {
+ 
++__global__ void k_rb_f16_to_f32(const _Float16* __restrict__ x, float* __restrict__ y, size_t n) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i < n) y[i] = static_cast<float>(x[i]);
++}
++
+ // ABI-exact minimal C definitions matching ROCm hipblaslt.h + hip/library_types.h + hipblas-common.h
+ struct DynBlasLtAlgo {
+     uint8_t data[16]{};
+@@ -52,8 +58,11 @@ public:
+ 
+     bool init(bool is_uma, strata::hip_uma::AmdGen gen) noexcept {
+         release();
+-        if (gen == strata::hip_uma::AmdGen::Rdna2 || gen == strata::hip_uma::AmdGen::Unknown) {
+-            return false;
++        if (gen == strata::hip_uma::AmdGen::Unknown) return false;
++        // RDNA2 has no hipBLASLt kernels; rocBLAS has gfx103x Tensile kernels. STRATA_INK_ROCBLAS=0 keeps the native kernels.
++        if (gen == strata::hip_uma::AmdGen::Rdna2) {
++            const char* env = std::getenv("STRATA_INK_ROCBLAS");
++            return (env && env[0] == '0') ? false : init_rocblas();
+         }
+         // Default ON for RDNA4 (gfx120x, tuned ROCm 7 Tensile BF16->FP32); default OFF for RDNA3/3.5
+         // (native Wave32 k_bf16_wmma_bf16_64x128 + fdot2<8> beats Windows/ROCm gfx1151 Tensile by +26-42%).
+@@ -124,6 +133,9 @@ public:
+     }
+ 
+     bool ready() const noexcept { return ready_; }
++    bool is_rocblas() const noexcept { return rb_handle_ != nullptr; }
++    double host_ms = 0.0;   // CPU time inside rocblas_gemm_ex (profiling)
++    long host_calls = 0;
+ 
+     // One-time warmup inside backend init(): pays the ~600ms lazy Tensile library load at startup
+     // instead of the user's first prompt TTFT, and pre-caches common trunk (M, N, K) shapes!
+@@ -151,6 +163,32 @@ public:
+                  const void* W_nk, const void* X_mk, void* Y_mn,
+                  int M, int N, int K, hipStream_t stream, float alpha = 1.0f) noexcept {
+         if (!ready_ || M <= 0 || N <= 0 || K <= 0) return false;
++        if (rb_handle_) {
++            // Same column-major problem as the hipBLASLt plan below: Y^T[N, M] = alpha * W^T(T)[N, K] @ X^T[K, M]
++            const int t = (in_type == kTypeF16) ? 150 : (in_type == kTypeBF16) ? 168 : 151;   // rocblas_datatype f16/bf16/f32
++            const int to = (out_type == kTypeF16) ? 150 : (out_type == kTypeBF16) ? 168 : 151;
++            const float beta = 0.0f;
++            if (fn_rb_set_stream_(rb_handle_, stream) != 0) return false;
++            // gfx103x Tensile: FP16 in / FP16 out (FP32 accumulate) runs 1.6-5x faster than FP16 in / FP32 out, so write FP16
++            // into a scratch buffer and widen it. STRATA_INK_ROCBLAS_F32OUT=1 keeps the direct FP32 output.
++            if (t == 150 && to == 151 && !rb_f32out_) {
++                const size_t n = static_cast<size_t>(M) * N;
++                if (rb_tmp_.bytes < n * 2) {
++                    strata::hip_uma::free_gpu_buffer(rb_tmp_);
++                    if (strata::hip_uma::alloc_gpu_buffer(rb_tmp_, n * 2, false) != hipSuccess) return false;
++                }
++                const auto h0 = std::chrono::steady_clock::now();
++                if (fn_rb_gemm_ex_(rb_handle_, kOpT, kOpN, N, M, K, &alpha, W_nk, t, K, X_mk, t, K, &beta,
++                                   rb_tmp_.dev_ptr, 150, N, rb_tmp_.dev_ptr, 150, N, 151, 0, 0, 0) != 0) return false;
++                host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
++                ++host_calls;
++                k_rb_f16_to_f32<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
++                    reinterpret_cast<const _Float16*>(rb_tmp_.dev_ptr), static_cast<float*>(Y_mn), n);
++                return true;
++            }
++            return fn_rb_gemm_ex_(rb_handle_, kOpT, kOpN, N, M, K, &alpha, W_nk, t, K, X_mk, t, K, &beta,
++                                  Y_mn, to, N, Y_mn, to, N, 151, 0, 0, 0) == 0;
++        }
+         const PlanKey key{in_type, out_type, M, N, K};
+         auto it = cache_.find(key);
+         if (it == cache_.end()) {
+@@ -185,6 +223,16 @@ public:
+         return gemm_tn(kTypeBF16, kTypeF32, W_nk, X_mk, Y_mn, M, N, K, stream, alpha);
+     }
+ 
++    // rocBLAS only: FP16 out straight into the caller's buffer (no widening pass)
++    bool gemm_f16_f16(const void* W_nk, const void* X_mk, void* Y_mn,
++                      int M, int N, int K, hipStream_t stream, float alpha = 1.0f) noexcept {
++        if (!rb_handle_ || M <= 0 || N <= 0 || K <= 0) return false;
++        const float beta = 0.0f;
++        if (fn_rb_set_stream_(rb_handle_, stream) != 0) return false;
++        return fn_rb_gemm_ex_(rb_handle_, kOpT, kOpN, N, M, K, &alpha, W_nk, 150, K, X_mk, 150, K, &beta,
++                              Y_mn, 150, N, Y_mn, 150, N, 151, 0, 0, 0) == 0;
++    }
++
+     bool gemm_f16_f32(const void* W_nk, const void* X_mk, float* Y_mn,
+                       int M, int N, int K, hipStream_t stream, float alpha = 1.0f) noexcept {
+         return gemm_tn(kTypeF16, kTypeF32, W_nk, X_mk, Y_mn, M, N, K, stream, alpha);
+@@ -200,6 +248,8 @@ public:
+             if (cp.md && fn_md_destroy_) fn_md_destroy_(cp.md);
+         }
+         cache_.clear();
++        if (rb_handle_ && fn_rb_destroy_) { fn_rb_destroy_(rb_handle_); rb_handle_ = nullptr; }
++        strata::hip_uma::free_gpu_buffer(rb_tmp_);
+         if (pref_ && fn_pref_destroy_) { fn_pref_destroy_(pref_); pref_ = nullptr; }
+         if (handle_ && fn_destroy_) { fn_destroy_(handle_); handle_ = nullptr; }
+         strata::hip_uma::free_gpu_buffer(ws_);
+@@ -216,6 +266,32 @@ public:
+     }
+ 
+ private:
++    bool init_rocblas() noexcept {
++#ifdef _WIN32
++        lib_ = static_cast<void*>(LoadLibraryA("rocblas.dll"));
++#else
++        lib_ = dlopen("librocblas.so.5", RTLD_LAZY | RTLD_LOCAL);
++        if (!lib_) lib_ = dlopen("librocblas.so", RTLD_LAZY | RTLD_LOCAL);
++#endif
++        if (!lib_) return false;
++#ifdef _WIN32
++        auto sym = [&](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib_), n)); };
++#else
++        auto sym = [&](const char* n) -> void* { return dlsym(lib_, n); };
++#endif
++        auto fn_create = reinterpret_cast<FnCreate>(sym("rocblas_create_handle"));
++        fn_rb_destroy_    = reinterpret_cast<FnDestroy>(sym("rocblas_destroy_handle"));
++        fn_rb_set_stream_ = reinterpret_cast<FnRbSetStream>(sym("rocblas_set_stream"));
++        fn_rb_gemm_ex_    = reinterpret_cast<FnRbGemmEx>(sym("rocblas_gemm_ex"));
++        if (!fn_create || !fn_rb_destroy_ || !fn_rb_set_stream_ || !fn_rb_gemm_ex_ || fn_create(&rb_handle_) != 0 || !rb_handle_) {
++            rb_handle_ = nullptr;
++            release();
++            return false;
++        }
++        ready_ = true;
++        return true;
++    }
++
+     struct PlanKey {
+         int in_type, out_type, M, N, K;
+         bool operator==(const PlanKey& o) const noexcept {
+@@ -286,6 +362,16 @@ private:
+                                       const void*, const void*, void*, void*, void*, const DynBlasLtAlgo*,
+                                       void*, size_t, hipStream_t);
+ 
++    using FnRbSetStream = int32_t (*)(void*, hipStream_t);
++    using FnRbGemmEx    = int32_t (*)(void*, int, int, int, int, int, const void*, const void*, int, int, const void*, int, int,
++                                      const void*, const void*, int, int, void*, int, int, int, int, int32_t, uint32_t);
++    void* rb_handle_ = nullptr;
++    strata::hip_uma::GpuBuffer rb_tmp_{};
++    bool rb_f32out_ = [] { const char* e = std::getenv("STRATA_INK_ROCBLAS_F32OUT"); return e && e[0] == '1'; }();
++    FnDestroy     fn_rb_destroy_    = nullptr;
++    FnRbSetStream fn_rb_set_stream_ = nullptr;
++    FnRbGemmEx    fn_rb_gemm_ex_    = nullptr;
++
+     void* lib_ = nullptr;
+     void* handle_ = nullptr;
+     void* pref_ = nullptr;
+diff --git a/engine/src/inkling2/hip/ink_hip_codecs.hip.h b/engine/src/inkling2/hip/ink_hip_codecs.hip.h
+index 6c6a27ed5..6996af7e3 100644
+--- a/engine/src/inkling2/hip/ink_hip_codecs.hip.h
++++ b/engine/src/inkling2/hip/ink_hip_codecs.hip.h
+@@ -4288,6 +4288,66 @@ __global__ void __launch_bounds__(256) k_moe_reduce_buckets(
+     moe_out[static_cast<size_t>(b) * D + d] = acc;
+ }
+ 
++// k_moe_reduce_buckets over FP16 bucket outputs (the RDNA2 rocBLAS prompt route writes FP16 directly)
++__global__ void __launch_bounds__(256) k_moe_reduce_buckets_h(
++    const half_t* __restrict__ bucket_y, const int32_t* __restrict__ slotk_to_bidx, const float* __restrict__ topk_weights,
++    float* __restrict__ moe_out, int B, int top_k, int D) {
++    const int d = blockIdx.x * blockDim.x + threadIdx.x;
++    const int b = blockIdx.y;
++    if (d >= D || b >= B) return;
++    float acc = 0.0f;
++    for (int k = 0; k < top_k; ++k) {
++        const int sk = b * top_k + k;
++        acc = fmaf(static_cast<float>(bucket_y[static_cast<size_t>(slotk_to_bidx[sk]) * D + d]), topk_weights[sk], acc);
++    }
++    moe_out[static_cast<size_t>(b) * D + d] = acc;
++}
++
++// RDNA2 rocBLAS dense route: BF16 weights -> FP16 (exact for |w| in FP16 range), and FP16 GEMM out -> FP32 (+ bias)
++__global__ void __launch_bounds__(256) k_bf16_to_f16_vec4(const uint16_t* __restrict__ src, half_t* __restrict__ dst, size_t n4) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i >= n4) return;
++    const uint2 v = reinterpret_cast<const uint2*>(src)[i];
++    const uint32_t w[4] = {v.x << 16, v.x & 0xffff0000u, v.y << 16, v.y & 0xffff0000u};
++    half_t* d = dst + i * 4;
++    for (int j = 0; j < 4; ++j) d[j] = static_cast<half_t>(__builtin_bit_cast(float, w[j]));
++}
++__global__ void __launch_bounds__(256) k_f16_to_f32_bias(const half_t* __restrict__ y16, const float* __restrict__ bias,
++                                                         float* __restrict__ y, int M, int N) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i >= static_cast<size_t>(M) * N) return;
++    y[i] = static_cast<float>(y16[i]) + (bias ? bias[i % N] : 0.0f);
++}
++
++// RDNA2 rocBLAS prompt route: the layer's descriptor table with only the VRAM experts that got 1..min_rows-1 rows
++// (the grouped native kernels run those in one launch; null descriptors are skipped). Block: 128.
++__global__ void __launch_bounds__(128) k_moe_small_descs(
++    const GpuExpertDesc* __restrict__ all, const int32_t* __restrict__ exp_off, GpuExpertDesc* __restrict__ small, int min_rows) {
++    const int e = threadIdx.x;
++    const int m = exp_off[e + 1] - exp_off[e];
++    GpuExpertDesc d = all[e];
++    if (!(m > 0 && m < min_rows)) d.body = nullptr;
++    small[e] = d;
++}
++
++// Bucket reduce over the two outputs of that route: FP32 rows of the grouped small experts, FP16 rows of the rest.
++__global__ void __launch_bounds__(256) k_moe_reduce_buckets_mixed(
++    const half_t* __restrict__ y16, const float* __restrict__ y32, const GpuExpertDesc* __restrict__ small,
++    const int32_t* __restrict__ topk_ids, const int32_t* __restrict__ slotk_to_bidx, const float* __restrict__ topk_weights,
++    float* __restrict__ moe_out, int B, int top_k, int D) {
++    const int d = blockIdx.x * blockDim.x + threadIdx.x;
++    const int b = blockIdx.y;
++    if (d >= D || b >= B) return;
++    float acc = 0.0f;
++    for (int k = 0; k < top_k; ++k) {
++        const int sk = b * top_k + k;
++        const size_t at = static_cast<size_t>(slotk_to_bidx[sk]) * D + d;
++        const float y = small[topk_ids[sk]].body ? y32[at] : static_cast<float>(y16[at]);
++        acc = fmaf(y, topk_weights[sk], acc);
++    }
++    moe_out[static_cast<size_t>(b) * D + d] = acc;
++}
++
+ // Masked deterministic reduction across top_k=8 bucket outputs for Dual-GPU EP (skips experts with null body!)
+ // Grid: ((D + 255) / 256, B), Block: 256
+ __global__ void __launch_bounds__(256) k_moe_reduce_buckets_masked(
+@@ -7584,15 +7644,16 @@ __global__ void __launch_bounds__(256) k_unpack_sk_paired2_f16(
+ }
+ 
+ // Fused SITU + optional sq_xd_dn divide directly on hipBLASLt FP32 gu[m_e, 2*inter] -> act[m_e, inter] FP16!
++template <typename GU>
+ __global__ void __launch_bounds__(256) k_situ_interleaved_sq(
+-    const float* __restrict__ gu,
++    const GU* __restrict__ gu,
+     const half_t* __restrict__ sq_xd_dn,  // nullptr for SF4/MX8, or [inter] FP16 for S_K
+     half_t* __restrict__ act_out,
+     int m_e, int inter, float beta, float lb) {
+     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+     if (idx >= m_e * inter) return;
+-    const float g = gu[static_cast<size_t>(idx) * 2];
+-    const float u = gu[static_cast<size_t>(idx) * 2 + 1];
++    const float g = static_cast<float>(gu[static_cast<size_t>(idx) * 2]);
++    const float u = static_cast<float>(gu[static_cast<size_t>(idx) * 2 + 1]);
+     float v = situ_f32(g, u, beta, lb);
+     if (sq_xd_dn) v /= static_cast<float>(sq_xd_dn[idx % inter]);
+     act_out[idx] = static_cast<half_t>(v);
+diff --git a/engine/src/inkling2/hip/ink_hip_ops.hip.h b/engine/src/inkling2/hip/ink_hip_ops.hip.h
+index 2854fd4d3..60c37f9cb 100644
+--- a/engine/src/inkling2/hip/ink_hip_ops.hip.h
++++ b/engine/src/inkling2/hip/ink_hip_ops.hip.h
+@@ -1805,6 +1805,146 @@ __global__ void __launch_bounds__(128) k3_flash_swa_gqa(
+     *reinterpret_cast<float4*>(O_out + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0) = make_float4(o0, o1, o2, o3);
+ }
+ 
++// Query-tiled Flash-SWA / Flash-GQA for prompt chunks of one slot (no WMMA: RDNA2). Same math as k3_flash_swa_gqa
++// (sinks, rel bias, SWA ring, paged FP16/FP8 KV, sigmoid gate); only the summation order differs.
++// One block = one Q head x 8 consecutive queries (one wave each). K/V tiles of 32 positions are loaded once into LDS
++// and shared by the 8 queries; lane j scores key j with a full 128-dim dot product (no cross-lane reduce per key),
++// then one max/sum per tile and a 32-key P.V update of the lane's 4 dims.
++// Grid: (n_q_heads, (M + 7) / 8), Block: 256
++template <bool FP8_KV>
++__global__ void __launch_bounds__(256) k3_flash_swa_gqa_qtile(
++    const float* __restrict__ Q, const float* __restrict__ gate_attn, const float* __restrict__ rel_bias,
++    const float* __restrict__ sink_logit, const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos,
++    const int32_t* __restrict__ page_table, int max_pages_per_slot,
++    const void* __restrict__ k_pool, const void* __restrict__ v_pool,
++    const float* __restrict__ k_scales, const float* __restrict__ v_scales,
++    float* __restrict__ O_out, int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
++    constexpr int QB = 8, KT = 32, HD = 128, KS2 = HD / 2 + 1;   // K rows as half2, padded: lane j's row starts in bank j
++    __shared__ uint32_t sK[KT * KS2];
++    __shared__ uint2 sV[KT * (HD / 4)];
++    __shared__ uint32_t sQ[QB][HD / 2];
++    __shared__ float sP[QB][KT];
++
++    const int tid = threadIdx.x;
++    const int wave = tid >> 5;
++    const int lane = tid & 31;
++    const int qh = blockIdx.x;
++    const int m0 = blockIdx.y * QB;
++    const int m = m0 + wave;
++    const bool active = m < M;
++    const int m_last = min(m0 + QB, M) - 1;
++    const int kvh = qh / (n_q_heads / n_kv_heads);
++    const int slot = slot_ids[m0];
++    const int32_t* pt_row = page_table + slot * max_pages_per_slot;
++    const int elems = n_kv_heads * HD;
++    const float scale = rsqrtf(128.0f);
++
++    const int cur_pos = active ? pos[m] : -1;
++    const int k_start = (active && swa_window > 0 && cur_pos >= swa_window) ? (cur_pos - swa_window + 1) : 0;
++    const int pos_first = pos[m0];
++    const int blk_lo = (swa_window > 0 && pos_first >= swa_window) ? (pos_first - swa_window + 1) : 0;
++    const int blk_hi = pos[m_last];
++
++    if (active) {
++        const float4 qv = *reinterpret_cast<const float4*>(Q + (static_cast<size_t>(m) * n_q_heads + qh) * HD + lane * 4);
++        const hv2 qa = {static_cast<half_t>(qv.x * scale), static_cast<half_t>(qv.y * scale)};
++        const hv2 qb = {static_cast<half_t>(qv.z * scale), static_cast<half_t>(qv.w * scale)};
++        sQ[wave][lane * 2 + 0] = __builtin_bit_cast(uint32_t, qa);
++        sQ[wave][lane * 2 + 1] = __builtin_bit_cast(uint32_t, qb);
++    }
++    float max_l = (active && sink_logit) ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
++    float sum_exp = (active && sink_logit) ? 1.0f : 0.0f;
++    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
++    const float* rb_row = (active && rel_bias) ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
++
++    for (int kt = blk_lo; kt <= blk_hi; kt += KT) {
++        __syncthreads();   // previous tile fully consumed (and sQ written on the first pass)
++        // 32 keys x 32 four-dim chunks = 1024 loads of K and of V, 4 per thread
++        for (int i = tid; i < KT * (HD / 4); i += 256) {
++            const int j = i >> 5, c = i & 31;
++            const int kp = kt + j;
++            uint2 kh = make_uint2(0u, 0u), vh = make_uint2(0u, 0u);
++            if (kp <= blk_hi) {
++                const int ring_p = (swa_window > 0) ? (kp % swa_ring) : kp;
++                const int phys = pt_row[ring_p >> 6];
++                const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
++                const size_t base = tok_base * elems + kvh * HD + c * 4;
++                if constexpr (FP8_KV) {
++                    const float ks = k_scales ? k_scales[tok_base] : 1.0f;
++                    const float vs = v_scales ? v_scales[tok_base] : 1.0f;
++                    const uint32_t kw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_pool) + base);
++                    const uint32_t vw = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_pool) + base);
++                    const float k0 = e4m3fn_to_f32(static_cast<uint8_t>(kw & 0xFFu)) * ks;
++                    const float k1 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 8) & 0xFFu)) * ks;
++                    const float k2 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 16) & 0xFFu)) * ks;
++                    const float k3 = e4m3fn_to_f32(static_cast<uint8_t>((kw >> 24) & 0xFFu)) * ks;
++                    const float v0 = e4m3fn_to_f32(static_cast<uint8_t>(vw & 0xFFu)) * vs;
++                    const float v1 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 8) & 0xFFu)) * vs;
++                    const float v2 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 16) & 0xFFu)) * vs;
++                    const float v3 = e4m3fn_to_f32(static_cast<uint8_t>((vw >> 24) & 0xFFu)) * vs;
++                    const hv2 k01 = {static_cast<half_t>(k0), static_cast<half_t>(k1)}, k23 = {static_cast<half_t>(k2), static_cast<half_t>(k3)};
++                    const hv2 v01 = {static_cast<half_t>(v0), static_cast<half_t>(v1)}, v23 = {static_cast<half_t>(v2), static_cast<half_t>(v3)};
++                    kh = make_uint2(__builtin_bit_cast(uint32_t, k01), __builtin_bit_cast(uint32_t, k23));
++                    vh = make_uint2(__builtin_bit_cast(uint32_t, v01), __builtin_bit_cast(uint32_t, v23));
++                } else {
++                    kh = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(k_pool) + base);
++                    vh = *reinterpret_cast<const uint2*>(static_cast<const half_t*>(v_pool) + base);
++                }
++            }
++            sK[j * KS2 + c * 2 + 0] = kh.x;
++            sK[j * KS2 + c * 2 + 1] = kh.y;
++            sV[j * (HD / 4) + c] = vh;
++        }
++        __syncthreads();
++        if (!active || kt > cur_pos || kt + KT - 1 < k_start) continue;   // whole tile outside this query's window
++
++        // lane j: score of key kt + j
++        const int kp = kt + lane;
++        float sc = -1e30f;
++        if (kp >= k_start && kp <= cur_pos) {
++            const uint32_t* kr = sK + lane * KS2;
++            float a0 = 0.f, a1 = 0.f;
++#pragma unroll 8
++            for (int d2 = 0; d2 < HD / 2; d2 += 2) {
++                a0 = fdot2_f32(sQ[wave][d2], kr[d2], a0);
++                a1 = fdot2_f32(sQ[wave][d2 + 1], kr[d2 + 1], a1);
++            }
++            sc = a0 + a1;
++            const int dist = cur_pos - kp;
++            if (rb_row && dist < max_rel) sc += rb_row[dist];
++        }
++        const float new_max = fmaxf(max_l, wave32_max(sc));
++        const float p = (sc > -1e29f) ? __expf(sc - new_max) : 0.0f;
++        const float alpha = __expf(max_l - new_max);
++        sum_exp = fmaf(sum_exp, alpha, wave32_sum(p));
++        max_l = new_max;
++        sP[wave][lane] = p;
++        __builtin_amdgcn_wave_barrier();
++        o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
++#pragma unroll 8
++        for (int j = 0; j < KT; ++j) {
++            const float pj = sP[wave][j];
++            const uint2 vh = sV[j * (HD / 4) + lane];
++            float v0, v1, v2, v3;
++            h2_unpack(vh.x, v0, v1); h2_unpack(vh.y, v2, v3);
++            o0 = fmaf(pj, v0, o0); o1 = fmaf(pj, v1, o1); o2 = fmaf(pj, v2, o2); o3 = fmaf(pj, v3, o3);
++        }
++        __builtin_amdgcn_wave_barrier();
++    }
++
++    if (!active) return;
++    const float inv_s = 1.0f / fmaxf(sum_exp, 1e-30f);
++    o0 *= inv_s; o1 *= inv_s; o2 *= inv_s; o3 *= inv_s;
++    if (gate_attn != nullptr) {
++        const float4 gv = *reinterpret_cast<const float4*>(gate_attn + (static_cast<size_t>(m) * n_q_heads + qh) * HD + lane * 4);
++        o0 *= 1.0f / (1.0f + __expf(-gv.x));
++        o1 *= 1.0f / (1.0f + __expf(-gv.y));
++        o2 *= 1.0f / (1.0f + __expf(-gv.z));
++        o3 *= 1.0f / (1.0f + __expf(-gv.w));
++    }
++    *reinterpret_cast<float4*>(O_out + (static_cast<size_t>(m) * n_q_heads + qh) * HD + lane * 4) = make_float4(o0, o1, o2, o3);
++}
++
+ // 4-Wave Split-KV Flash-SWA / Flash-GQA for small batches (M <= 8: B=1 decode & B=8 DSpark verify!):
+ // Launches 1 block per (qh, m) = 24 blocks x 4 waves = 96 waves at B=1 (4x-8x faster at P=256..2048!).
+ // Zero barrier in the entire KV loop; 1 single __syncthreads() at the end merges the 4 waves' online softmax!
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 5f51e993c..e36254664 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -21336,6 +21336,42 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_ATTN_TILED",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 10209,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:572",
++    "docs/AMD_HIP.md:583"
++   ],
++   "first_commit": "3a9c682699",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "3a9c682699",
++   "last_date": "2026-11-27",
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP, RDNA2 only: prompt chunks (B >= 64, one slot) use the query-tiled attention k3_flash_swa_gqa_qtile (8 queries share 32-key K/V tiles in LDS, fdot2); same sinks / rel bias / SWA ring / FP8 KV; attention 155 -> 62 ms per 512-token chunk on an RX 6900 XT. =0 keeps k3_flash_swa_gqa.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_CHUNK_AUTO",
+    "backends": [
+@@ -21441,6 +21477,41 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_DEC_SPLITS",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 890,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:586"
++   ],
++   "first_commit": "035a83d339",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "035a83d339",
++   "last_date": "2026-11-27",
++   "status": "opt-in",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP split-KV decode attention: KV splits per head (4, 16 or 32). Default 16 on RDNA2 when max context > 8K (+5% decode at 1K, +14% at 30K on an RX 6900 XT), else 4; fixed per engine because graph capture records the grid.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_DFLASH2",
+    "backends": [
+@@ -23232,6 +23303,41 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_KEEP_CHUNK",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 1800,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:585"
++   ],
++   "first_commit": "4e3fcde803",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "4e3fcde803",
++   "last_date": "2026-11-27",
++   "status": "opt-in",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP: =1 keeps the configured --chunk on a card with < 2.5 GiB free after load (the tight-VRAM cap to 512 / 256), for a caller that measured its VRAM peak with that chunk.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_KEEP_MAPPED_PAGES",
+    "backends": [
+@@ -23866,6 +23972,41 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_MOE_PROF",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 10149,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:587"
++   ],
++   "first_commit": "b6c17805da",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "b6c17805da",
++   "last_date": "2026-11-27",
++   "status": "research",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP: =1 prints one [MOE-PROF] line per prompt chunk (B >= 64): GPU time of weight unpack, GEMM, SITU, RAM-expert waits, the offsets sync gap, and rocBLAS host time.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_MOE_V1",
+    "backends": [
+@@ -24301,6 +24442,42 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_PIN_CORE",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 1378,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:574",
++    "docs/AMD_HIP.md:584"
++   ],
++   "first_commit": "4e3fcde803",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "4e3fcde803",
++   "last_date": "2026-11-27",
++   "status": "opt-in",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP hybrid placement: =1 loads every expert of the looped core layers into VRAM first, then the rest in the pack order. The core visits (36 of 48) then take the zero-sync GPU decode path. RX 6900 XT SQ-15 with 9.79 GB VRAM experts: decode 37.8 -> 41.2 tok/s.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_PIN_GB",
+    "backends": [
+@@ -26302,6 +26479,155 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_ROCBLAS",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_blaslt.hpp",
++     "line": 64,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:572",
++    "docs/AMD_HIP.md:581"
++   ],
++   "first_commit": "b6c17805da",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "b6c17805da",
++   "last_date": "2026-11-27",
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP, RDNA2 (gfx103x, no hipBLASLt kernels): prompt chunks (M >= 64) run their dense and expert GEMMs through rocBLAS (gemm_ex FP16 in, FP16 out, FP32 accumulate; FP16 out is 1.6-5x faster than FP32 out on gfx103x Tensile). RX 6900 XT SQ-15: prefill 264 -> 765 tok/s at 2K, KLD vs CPU FP32 0.0042 (old path 0.0046). =0 keeps the native kernels.",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_INK_ROCBLAS_DENSE",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 10210,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/AMD_HIP.md:582"
++   ],
++   "first_commit": "34ac7879ea",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "34ac7879ea",
++   "last_date": "2026-11-27",
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP RDNA2 rocBLAS route: dense BF16 projections of prompt chunks widen the weight to FP16 per call and run one FP16 GEMM (BF16 GEMMs run ~6.7 TFLOPS on gfx103x). =0 keeps the BF16 route.",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_INK_ROCBLAS_F32OUT",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_blaslt.hpp",
++     "line": 370,
++     "backend": "hip",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 952,
++     "backend": "hip",
++     "fn": "getenv"
++    },
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 952,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "first_commit": "b6c17805da",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "6df858b46a",
++   "last_date": "2026-11-27",
++   "status": "research",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP RDNA2 rocBLAS route: =1 makes the expert GEMMs write FP32 directly (the slower gfx103x Tensile path), for A/B against the FP16-out route.",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_INK_ROCBLAS_MIN_ROWS",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 10213,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": "16",
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "first_commit": "6df858b46a",
++   "first_date": "2026-11-27",
++   "since": null,
++   "last_commit": "6df858b46a",
++   "last_date": "2026-11-27",
++   "status": "research",
++   "owner": "inkling2/hip",
++   "note": "strata-inkling HIP RDNA2 rocBLAS route: experts with fewer rows than N (default 16) in a prompt chunk run in two grouped native launches instead of an FP16 unpack + rocBLAS each.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_RTX5060TI",
+    "backends": [

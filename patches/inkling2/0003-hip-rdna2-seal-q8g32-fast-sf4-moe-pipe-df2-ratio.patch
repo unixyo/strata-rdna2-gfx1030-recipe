@@ -1,0 +1,2906 @@
+From 2ff5a50ee73554f141c4d47d1b890ed81906dfd1 Mon Sep 17 00:00:00 2001
+From: unixyo <247697626+unixyo@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 11:31:48 +0900
+Subject: [PATCH] inkling2(hip/rdna2): seal Q8_g32 fast path, pipelined SF4
+ MoE, and All-SF4 DF2 ratio
+
+Empirically verified on RX 6900 XT (gfx1030, 16 GiB VRAM, 21/21 new kernels 0 spill):
+
+1. Q8_g32 full-parity fast path (ink_hip_rdna2_q8g32_fast.hip.h, rollback via STRATA_INK_RDNA2_Q8G32_FAST=0):
+   - LDS-cached skinny QKVRG GEMV (+ fused FP32 sinks/k_dyn/v_dyn, 30-65 VGPR) and WO GEMV (+ fused attn_sconv/history shift, 30-46 VGPR) for M<=16.
+   - Double-buffered software-pipelined 64x128x32 sdot4 prefill GEMM (14 KiB LDS, 192 VGPR, 0 spill).
+   - t2a_q8g32 (Mean KLD 0.008077, dKLD=-0.00003 vs T0): plain decode 48.24 -> 65.08 t/s (+34.9%), 2K prefill 1792 -> 1913 t/s.
+   - t2c_q8g32 (Mean KLD 0.008676, Top-1 97.66%, PPL 15.381, 24/24+DF2+c512): plain decode 42.19 -> 65.66 t/s (+55.6%), DF2 short 75.7-77.0 t/s, 2K prefill 1882 t/s.
+
+2. Double-buffered software-pipelined BM64xBN128 SF4 MoE prefill (ink_hip_rdna2_sf4_moe_pipe.hip.h, rollback via STRATA_INK_RDNA2_SF4_PIPE=0):
+   - 31.3 KiB LDS, 196 VGPR, 0 spill; cuts sync_lds 72 -> 36 and overlaps global expert loads with sdot4 compute.
+   - t2c_sf4 2K prefill 2000 -> 2063-2068 t/s (0.99s), 4K prefill 1882 -> 1949 t/s, MOE-PROF 150.4 -> 141.5 ms (min 137.8 ms).
+   - t2a_hifi --bench 2K prefill (c256+DF2) 1439 -> 1704 t/s (+18.4%).
+
+3. Lossless RDNA2 All-SF4 (tier 3) DFlash2 window ratio default 6.5 (opt-out via STRATA_INK_DFLASH2_RATIO=0):
+   - t2c_sf4 DF2 78.36 short / 79.94-80.28 2K t/s; t2c_q8g32 DF2 75.69 short / 73.12 2K t/s.
+
+4. Build & hygiene fixes:
+   - CMake DEPFILE + header DEPENDS for multi-gen HIP backend incremental rebuilds.
+   - Added alignas(16) on LDS arrays and pin_col >= K guard in ink_hip_rdna2_trunk_attn.hip.h.
+   - Rejected and removed losing Phase 3 candidates (Q8ROW_32K -2.1%, SF4_BM32 -21.7%, Active Q8_16 < direct exact, DF2_CAL 2K regression).
+---
+ docs/SETTINGS.md                              | 152 +--
+ engine/src/inkling2/hip/CMakeLists.txt        |   9 +
+ .../src/inkling2/hip/ink_hip_backend.hip.cpp  |  49 +-
+ .../hip/ink_hip_rdna2_q8g32_fast.hip.h        | 895 ++++++++++++++++++
+ .../hip/ink_hip_rdna2_sf4_moe_pipe.hip.h      | 467 +++++++++
+ .../hip/ink_hip_rdna2_trunk_attn.hip.h        |  12 +-
+ terminal/data/settings-register.json          | 244 +++--
+ 7 files changed, 1648 insertions(+), 180 deletions(-)
+ create mode 100644 engine/src/inkling2/hip/ink_hip_rdna2_q8g32_fast.hip.h
+ create mode 100644 engine/src/inkling2/hip/ink_hip_rdna2_sf4_moe_pipe.hip.h
+
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index aaf5d512d..fbe51d075 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -17,14 +17,14 @@ Off unless you set them. The last column says where each one is described.
+ | Setting | Value | Applies to | Described in |
+ |---|---|---|---|
+ | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_ARENA_FALLBACK_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ARENA_MMAP` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-2x-mi50/README.md) |
+-| `STRATA_ARENA_PIN_GIB` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_ARENA_PIN_GIB` | on / off | NVIDIA and AMD, Intel Arc | [BATCHING.md](BATCHING.md), [PREFILL_HEAD_ALIAS.md](PREFILL_HEAD_ALIAS.md), [STRIX_HALO.md](STRIX_HALO.md) |
+ | `STRATA_ARENA_RAM_WAIT_S` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ARGMAX_MULTI` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+-| `STRATA_ARGMAX_ROWS_SM70` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_ARGMAX_ROWS_SM70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_ATTN_PRE75` | on / off | NVIDIA and AMD, Intel Arc | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-04-rdna2-pre75-attention/README.md) |
+ | `STRATA_ATTN_PRE75_SLOTS` | number | NVIDIA and AMD | - |
+ | `STRATA_ATTN_RS` | number | Intel Arc | [INTEL.md](INTEL.md) |
+@@ -43,16 +43,16 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_CKPT_REREAD` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md), [PROMPT_CACHE_TAIL.md](PROMPT_CACHE_TAIL.md) |
+ | `STRATA_CKPT_THREADS` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+ | `STRATA_CKPT_VRAM_SLOTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_COLD_OVERLAP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
++| `STRATA_COLD_OVERLAP` | number | NVIDIA and AMD | [release-notes-0.2.0.md](release-notes-0.2.0.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_COLD_TRACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+ | `STRATA_COPY_HIP_PRIO` | number | NVIDIA and AMD | - |
+ | `STRATA_CUDA_PEER_P2P` | number | NVIDIA and AMD | - |
+ | `STRATA_CUDA_PEER_PINNED` | number | NVIDIA and AMD | - |
+ | `STRATA_DBG_GDN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+-| `STRATA_DENSE_F32` | number | NVIDIA | [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-12-p40-sm61-kernels/README.md) |
++| `STRATA_DENSE_F32` | number | NVIDIA | [OLDER_GPUS.md](OLDER_GPUS.md), [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [README.md](bench-results/2026-10-12-p40-sm61-kernels/README.md) |
+ | `STRATA_DENSE_I8_TC` | number | NVIDIA and AMD | - |
+-| `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
++| `STRATA_DENSE_MMQ` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md), [prefill-ab.md](bench-results/2026-10-05-community-gfx1151/prefill-ab.md) |
+ | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_DETERMINISTIC` | on / off | NVIDIA and AMD | [DETERMINISTIC.md](DETERMINISTIC.md) |
+ | `STRATA_DF2_GEMM_TC` | on / off | NVIDIA and AMD | - |
+@@ -62,7 +62,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_DUMP_FIRST_LOGITS` | on / off | NVIDIA and AMD, Intel Arc | [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
+ | `STRATA_DUMP_MOE_INPUT` | text | NVIDIA and AMD | [NVFP4.md](NVFP4.md) |
+ | `STRATA_EMBED_VRAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_EXCHANGE_ROTATE` | on / off | NVIDIA and AMD, Intel Arc, CPU | [DETAILS.md](DETAILS.md), [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md), [README.md](bench-results/2026-10-06-community-2x-rx-7900-gre/README.md) |
++| `STRATA_EXCHANGE_ROTATE` | on / off | NVIDIA and AMD, Intel Arc, CPU | [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md), [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-06-community-2x-rx-7900-gre/README.md) |
+ | `STRATA_EXPDEC_MINB` | number | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
+ | `STRATA_EXPDEC_MINBLK` | number | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
+ | `STRATA_EXPDEC_RB` | number | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
+@@ -71,13 +71,13 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_EXPERT_NIBBLE_RECHECK` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
+ | `STRATA_EXPERT_NIBBLE_SKIP` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
+ | `STRATA_EXPERT_V2K` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [QWEN36.md](QWEN36.md) |
+-| `STRATA_EXP_MODE` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
++| `STRATA_EXP_MODE` | number | NVIDIA and AMD, Intel Arc | [OLDER_GPUS.md](OLDER_GPUS.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
+ | `STRATA_F16_RANGE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md), [README.md](bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md) |
+ | `STRATA_FETCH_THREADS` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
+ | `STRATA_FILE_CACHE_OLD_RULE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_FILE_RELEASE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-04-windows-mapped-release/README.md) |
+ | `STRATA_FILL_AHEAD` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+-| `STRATA_FS_SLOTS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_FS_SLOTS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_GDN_CHUNK` | number | NVIDIA and AMD | [GDN_CONTRACT.md](GDN_CONTRACT.md), [NVIDIA_V100.md](NVIDIA_V100.md), [RESULTS.md](bench-results/2026-10-02-gdn-chunk/RESULTS.md) |
+ | `STRATA_GDN_PIPELINE` | number | NVIDIA and AMD, Intel Arc | [GDN_CONTRACT.md](GDN_CONTRACT.md) |
+ | `STRATA_GDN_REC_HEADS` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+@@ -90,9 +90,9 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_GRAPH_PRIO` | number | NVIDIA | [DETAILS.md](DETAILS.md) |
+ | `STRATA_GR_DOWN_TG` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
+ | `STRATA_GR_FUSED` | on / off | NVIDIA and AMD | - |
+-| `STRATA_GR_Q8_DOWN_MODE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
+-| `STRATA_GR_Q8_UP_COLS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
+-| `STRATA_GR_Q8_UP_MODE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_GR_Q8_DOWN_MODE` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_GR_Q8_UP_COLS` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_GR_Q8_UP_MODE` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_GR_RDNA` | on / off | NVIDIA and AMD | - |
+ | `STRATA_GR_SPLIT` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_GR_V70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
+@@ -104,9 +104,9 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_HC_REQ8` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_HEAD_HOST` | on / off | NVIDIA and AMD | - |
+ | `STRATA_HIPBLASLT_MOE_MIN_B` | number | AMD | - |
+-| `STRATA_HIPBLASLT_TUNING` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [AMD_HIP_PERFORMANCE.md](AMD_HIP_PERFORMANCE.md), [RADEON_780M.md](RADEON_780M.md) |
+-| `STRATA_HIPBLASLT_VERBOSE` | text | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [METHOD-AND-DISCLOSURES.md](bench-results/2026-10-03-community-r9700-windows/METHOD-AND-DISCLOSURES.md), [README.md](bench-results/2026-10-03-community-r9700-windows/README.md) |
+-| `STRATA_HIP_ADAPT_KERNEL_COPY` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md) |
++| `STRATA_HIPBLASLT_TUNING` | on / off | AMD, Intel Arc | [STRIX_HALO.md](STRIX_HALO.md), [RADEON_780M.md](RADEON_780M.md), [AMD_HIP.md](AMD_HIP.md) |
++| `STRATA_HIPBLASLT_VERBOSE` | text | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-07-community-gfx1150/README.md), [README.md](bench-results/2026-10-03-community-r9700-windows/README.md) |
++| `STRATA_HIP_ADAPT_KERNEL_COPY` | on / off | AMD, Intel Arc | [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md) |
+ | `STRATA_HIP_DYNAMIC_QUEUES` | on / off | NVIDIA and AMD | - |
+ | `STRATA_HIP_KV_FP8_SMALL` | on / off | AMD | [INKLING_KV.md](INKLING_KV.md) |
+ | `STRATA_HIP_RDNA2_MOE` | on / off | AMD | - |
+@@ -236,12 +236,12 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_INK_VERIFY_SHARED_KV` | on / off | NVIDIA and AMD | - |
+ | `STRATA_INK_VERIFY_SHARED_ROWS` | number | NVIDIA and AMD | - |
+ | `STRATA_IO_PF_AHEAD` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_IO_PF_GATE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
++| `STRATA_IO_PF_GATE` | number | NVIDIA and AMD | [release-notes-0.2.0.md](release-notes-0.2.0.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_IO_PF_GATE_LO` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_IO_PF_GATE_USEFUL` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_IO_PF_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md) |
+ | `STRATA_IO_PF_THREADS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_IO_PREFETCH` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [RADEON_780M.md](RADEON_780M.md) |
++| `STRATA_IO_PREFETCH` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
+ | `STRATA_IO_PREFETCH_DEPTH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_IQ3S_MT1` | on / off | CPU | [DETAILS.md](DETAILS.md) |
+ | `STRATA_IQ3S_WIDE` | number | Intel Arc | [INTEL.md](INTEL.md) |
+@@ -266,10 +266,10 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_KV_ROT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md) |
+ | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_L3_PF_TOP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
++| `STRATA_LEND_MIRROR` | text | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
+ | `STRATA_LM_HIP` | on / off | AMD | - |
+-| `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [DETERMINISTIC.md](DETERMINISTIC.md), [KVA.md](KVA.md) |
+-| `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
++| `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md), [DETERMINISTIC.md](DETERMINISTIC.md) |
++| `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [QUANTS.md](QUANTS.md), [README.md](bench-results/2026-10-07-v100-prompt-experts/README.md) |
+ | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
+ | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+@@ -283,15 +283,15 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
+-| `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
++| `STRATA_METAL_PROMPT_CHUNK` | text | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_SEG_FILL` | text | Mac | - |
+ | `STRATA_METAL_STREAM` | on / off | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_TRACE` | on / off | Mac | [MAC.md](MAC.md) |
+ | `STRATA_METAL_WIRE_ARENA` | number | Mac | [MAC.md](MAC.md) |
+-| `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [README.md](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
++| `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md), [BUILD.md](bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md) |
+ | `STRATA_MMQ_GROUP_SORT` | text | NVIDIA and AMD | - |
+-| `STRATA_MMVQ_IL_89` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_MMVQ_IL_89` | text | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MMVQ_IL_PF` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MMVQ_IL_ROWS` | on / off | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md) |
+@@ -315,7 +315,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PATTN_SM60` | number | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+ | `STRATA_PA_V2T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PCIE_AUTO_CANON` | on / off | NVIDIA and AMD | - |
+-| `STRATA_PCIE_FRAC_DEFAULT` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-20-0.2.1-idle-gpu/README.md) |
++| `STRATA_PCIE_FRAC_DEFAULT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-11-14-rdna2-pcie-auto/README.md) |
+ | `STRATA_PCIE_K_RULE` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PCIE_MIN1` | number | NVIDIA and AMD | [README.md](bench-results/2026-10-11-community-rtx3090-5600x-arena-pin-by-need/README.md) |
+ | `STRATA_PEER_AUTONOMOUS` | number | NVIDIA and AMD | [SECOND_GPU.md](SECOND_GPU.md) |
+@@ -330,9 +330,9 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PF_DMA_PAGEABLE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+ | `STRATA_PF_FUSED_F16` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PF_FUSED_IQ2S` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_PF_FUSED_NATIVE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_PF_FUSED_NATIVE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_PF_FUSED_NT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_PF_FUSED_Q2N` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_PF_FUSED_Q2N` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_PF_FUSED_SM75` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PF_FUSED_WS` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PF_GROUP_SCRATCH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+@@ -345,13 +345,13 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PF_P1A_FL3` | on / off | NVIDIA and AMD | - |
+ | `STRATA_PF_P1A_L2` | on / off | NVIDIA and AMD | - |
+ | `STRATA_PF_PEER_CPU` | number | NVIDIA and AMD | - |
+-| `STRATA_PF_SWITCH_MIN_T` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [README.md](bench-results/2026-10-09-community-4x-rx-7900-xt/README.md) |
++| `STRATA_PF_SWITCH_MIN_T` | number | NVIDIA and AMD, Intel Arc | [STRIX_HALO.md](STRIX_HALO.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
+ | `STRATA_PF_WMMA` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md), [README.md](bench-results/2026-10-07-v100-prompt-experts/README.md) |
+ | `STRATA_PF_WMMA2` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
+-| `STRATA_PIN_BY_NEED` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DOCKER.md](DOCKER.md), [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md) |
++| `STRATA_PIN_BY_NEED` | on / off | NVIDIA and AMD | [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md), [DOCKER.md](DOCKER.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_PIN_GUARD` | number | NVIDIA and AMD | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+ | `STRATA_PIN_RESERVE_GIB` | number | NVIDIA and AMD | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+-| `STRATA_PIPED_CONCURRENT` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [BATCHING.md](BATCHING.md) |
++| `STRATA_PIPED_CONCURRENT` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_PIPED_CONCURRENT_PRIO` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+ | `STRATA_PIPED_DECODE_MAX_MS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+ | `STRATA_PIPED_DECODE_MIN_MS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+@@ -363,11 +363,11 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+ | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
++| `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [release-notes-0.2.2.md](release-notes-0.2.2.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_ALWAYS_BORROW` | on / off | NVIDIA and AMD | - |
+ | `STRATA_PREFILL_AUTO_MAX` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+-| `STRATA_PREFILL_BORROW` | on / off | NVIDIA, AMD | [STRIX_HALO.md](STRIX_HALO.md), [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md) |
++| `STRATA_PREFILL_BORROW` | on / off | NVIDIA, AMD | [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [STRIX_HALO.md](STRIX_HALO.md) |
+ | `STRATA_PREFILL_CPU_SHARE_BATCH` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_CPU_SHARE_MAX` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_CPU_SHARE_NT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+@@ -376,10 +376,10 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_PREFILL_FIRST` | number | Intel Arc | [INTEL.md](INTEL.md) |
+ | `STRATA_PREFILL_HELP` | number | NVIDIA and AMD, Intel Arc | [BATCHING.md](BATCHING.md), [GYRO.md](GYRO.md), [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_PREFILL_HELP_FRAC` | number | NVIDIA and AMD, Intel Arc | [MULTI_GPU.md](MULTI_GPU.md) |
+-| `STRATA_PREFILL_HOST_PLAN` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md) |
++| `STRATA_PREFILL_HOST_PLAN` | on / off | NVIDIA and AMD | [release-notes-0.2.0.md](release-notes-0.2.0.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_ISSUER` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_LAYER_MAJOR` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+-| `STRATA_PREFILL_MMQ` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP_PERFORMANCE.md](AMD_HIP_PERFORMANCE.md), [INTEL.md](INTEL.md), [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
++| `STRATA_PREFILL_MMQ` | number | NVIDIA and AMD, Intel Arc | [OLDER_GPUS.md](OLDER_GPUS.md), [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md), [INTEL.md](INTEL.md) |
+ | `STRATA_PREFILL_PIPE` | number | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_PREFILL_RAM_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
+ | `STRATA_PREFILL_ROUTED_STREAM` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+@@ -408,47 +408,47 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_Q8_V70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
+ | `STRATA_QSA_CLUSTER` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+-| `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
++| `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
+ | `STRATA_RDNA_Q6K` | on / off | NVIDIA and AMD | - |
+ | `STRATA_RDNA_Q80_WMMA` | on / off | NVIDIA and AMD | - |
+-| `STRATA_RESIDENT_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+-| `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
++| `STRATA_RESIDENT_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md) |
++| `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
+ | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
+ | `STRATA_ROUTE_PER_TOKEN` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+-| `STRATA_ROUTE_PRIOR` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_ROUTE_PRIOR` | text | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [release-notes-0.2.0.md](release-notes-0.2.0.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_ROUTE_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ROUTE_RESIDENT_MTP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ROUTE_TAIL_RENORM` | text | NVIDIA and AMD | - |
+-| `STRATA_SCORES_HALVE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_SCORES_HALVE` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_SCORES_THREAD_TRACE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-11-gfx1100-qsa-scores/README.md) |
+-| `STRATA_SELECT_LONG` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_SELECT_LONG` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+ | `STRATA_SELECT_LONG_AT` | number | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
+-| `STRATA_SELECT_SIMT` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_SELECT_SIMT` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_SELECT_TWO_PASS_CHECK` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SELECT_TWO_PASS_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SM120_PERF` | on / off | NVIDIA | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SM121_PERF` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
+-| `STRATA_SM70_TABLE` | number | NVIDIA and AMD | [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_SM70_TABLE` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_SM86_DOWN_WS` | number | NVIDIA and AMD | - |
+ | `STRATA_SPEC_COUPLED` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SPEC_FIXED` | on / off | NVIDIA and AMD | [DETERMINISTIC.md](DETERMINISTIC.md) |
+ | `STRATA_SPEC_FIXED_TABLE` | number | NVIDIA and AMD | - |
+ | `STRATA_SPEC_GUMBEL` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md) |
+ | `STRATA_SPEC_MIN_TEMP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_SPEC_PROB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_SPEC_PROB` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_SPEC_PROB_GATE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SPEC_WATCH` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+ | `STRATA_SPLIT_HEADROOM` | number | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md) |
+ | `STRATA_SPLIT_HEADROOM_TOL` | number | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md) |
+ | `STRATA_SPLIT_LINK_MIN` | text | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
+-| `STRATA_SPLIT_MTP_BATCH` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md) |
++| `STRATA_SPLIT_MTP_BATCH` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-12-hc-persist-gfx1030/README.md) |
+ | `STRATA_SPLIT_OVERLAP` | number | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-20-0.2.1-idle-gpu/README.md) |
+ | `STRATA_SPLIT_UNIFORM` | on / off | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_SPLIT_WAIT_MS` | number | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_SSD_GBPS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+-| `STRATA_STAGER_SLEEP` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md) |
++| `STRATA_STAGER_SLEEP` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md) |
+ | `STRATA_STAGER_SSD` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_STAGE_PIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_STATE_HASH` | on / off | NVIDIA and AMD, Intel Arc | [SPLIT_SERVE.md](SPLIT_SERVE.md) |
+@@ -461,19 +461,19 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_TOPK_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_TQ_ISA` | on / off | CPU | [GYRO.md](GYRO.md) |
+ | `STRATA_UMA_COHERENT` | number | AMD | - |
+-| `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [STRIX_HALO.md](STRIX_HALO.md) |
+-| `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-01-community-rtx-5090-5950x/README.md) |
++| `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md), [STRIX_HALO.md](STRIX_HALO.md) |
++| `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md) |
+ | `STRATA_VERIFY_ALL_SLOTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+ | `STRATA_VERIFY_EARLY_PLE_FLAG` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+-| `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
++| `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [INTEL_ARC.md](INTEL_ARC.md), [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md) |
+ | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |
+ | `STRATA_VHEAD_BITPLANE` | number | NVIDIA and AMD | - |
+ | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
+-| `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
+ | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ 
+-## Switches that go back to earlier behaviour (145)
++## Switches that go back to earlier behaviour (147)
+ 
+ These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
+ version made it the default.
+@@ -483,36 +483,36 @@ version made it the default.
+ | `STRATA_ADAPT_SIGNAL` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ATTN_V3` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_BATCH_GROUPS_AUTO` | number | Intel Arc | v0.2.16 | - |
+-| `STRATA_BATCH_GROUPS_NV_SERIAL` | text | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_BATCH_GROUPS_NV_SERIAL` | text | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md), [release-notes-0.2.7.md](release-notes-0.2.7.md), [release-notes-0.2.1.md](release-notes-0.2.1.md) |
+ | `STRATA_BATCH_MTP_SERIAL` | on / off | NVIDIA and AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
+ | `STRATA_CONVERT_THREADS` | number | NVIDIA and AMD | v0.2.17 | - |
+-| `STRATA_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md) |
+-| `STRATA_DEQUANT_WIDE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [BATCHING.md](BATCHING.md) |
++| `STRATA_DEQUANT_WIDE` | number | NVIDIA and AMD | v0.2.16 | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_DF2_ATTN_TC` | on / off | NVIDIA and AMD | v0.2.19 | - |
+ | `STRATA_DF2_CTX_BATCH` | on / off | NVIDIA and AMD | v0.2.19 | - |
+ | `STRATA_DOT_X4` | text | CPU | v0.2.21 | - |
+ | `STRATA_EXPERT_I8` | text | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_FILE_TIER_IDLE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+-| `STRATA_GFX1151_CHUNK` | text | AMD | v0.2.16 | [release-notes-0.2.3.md](release-notes-0.2.3.md), [STRIX_HALO.md](STRIX_HALO.md), [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md) |
+-| `STRATA_GFX1151_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md), [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md) |
++| `STRATA_GFX1151_CHUNK` | text | AMD | v0.2.16 | [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [release-notes-0.2.3.md](release-notes-0.2.3.md), [STRIX_HALO.md](STRIX_HALO.md) |
++| `STRATA_GFX1151_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [STRIX_HALO.md](STRIX_HALO.md) |
+ | `STRATA_GFX11_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.19 | - |
+ | `STRATA_GFX11_EXP8` | text | AMD | v0.2.19 | - |
+ | `STRATA_GFX11_WMMA_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.19 | - |
+ | `STRATA_GFX12_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_GFX12_EXP8` | text | AMD | v0.2.20 | - |
+-| `STRATA_GR_V3` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md), [README.md](bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md) |
++| `STRATA_GR_V3` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md), [README.md](bench-results/2026-10-12-hc-persist-gfx1030/README.md) |
+ | `STRATA_HC_Q8_ALL_STAGES` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_HIPBLASLT` | number | AMD | v0.2.19 | - |
+ | `STRATA_HIP_CPU_SPLIT` | on / off | AMD | v0.2.21 | - |
+ | `STRATA_HIP_EXP8` | text | AMD | v0.2.20 | - |
+ | `STRATA_HIP_MAPPED_COHERENT` | on / off | NVIDIA and AMD | v0.2.19 | - |
+-| `STRATA_HIP_QUEUE_PRIME` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
++| `STRATA_HIP_QUEUE_PRIME` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.1.md](release-notes-0.2.1.md), [release-notes-0.2.2.md](release-notes-0.2.2.md), [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_HIP_RDNA2_GEMM` | on / off | AMD | v0.2.23 | - |
+ | `STRATA_I8_SM70` | text | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_IGPU_DEFAULTS` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md) |
+-| `STRATA_IGPU_PROMPT_SET` | on / off | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [RADEON_780M.md](RADEON_780M.md), [release-notes-0.2.1.md](release-notes-0.2.1.md) |
++| `STRATA_IGPU_PROMPT_SET` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [release-notes-0.2.1.md](release-notes-0.2.1.md), [STRIX_HALO.md](STRIX_HALO.md) |
+ | `STRATA_IL_PAD` | number | NVIDIA and AMD | v0.2.16 | - |
+-| `STRATA_INK_5090_DRAFTPOL` | text | NVIDIA | - | - |
++| `STRATA_INK_5090_DRAFTPOL` | number | NVIDIA | - | - |
+ | `STRATA_INK_5090_PF_ATOMIC` | on / off | NVIDIA and AMD | - | - |
+ | `STRATA_INK_ATTN_TILED` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_CHUNK_AUTO` | number | NVIDIA and AMD | v0.2.21 | - |
+@@ -535,6 +535,8 @@ version made it the default.
+ | `STRATA_INK_PROMOTE_ASYNC` | text | AMD | v0.2.21 | - |
+ | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
++| `STRATA_INK_RDNA2_Q8G32_FAST` | on / off | AMD | - | - |
++| `STRATA_INK_RDNA2_SF4_PIPE` | on / off | AMD | - | - |
+ | `STRATA_INK_ROCBLAS` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_ROCBLAS_DENSE` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_INK_RTX5060TI` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
+@@ -545,7 +547,7 @@ version made it the default.
+ | `STRATA_INK_SM120_PFQ` | on / off | NVIDIA | v0.2.23 | - |
+ | `STRATA_INK_SPLIT` | on / off | NVIDIA and AMD | v0.2.21 | - |
+ | `STRATA_INK_TIER` | on / off | NVIDIA and AMD | v0.2.21 | - |
+-| `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [DETAILS.md](DETAILS.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_IQ_MT_MIN` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [BATCHING.md](BATCHING.md), [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_KEEP_MAPPING` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+ | `STRATA_MEM_CREDIT_INACTIVE` | text | NVIDIA and AMD | v0.2.16 | - |
+@@ -554,8 +556,8 @@ version made it the default.
+ | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
+ | `STRATA_METAL_WRAP_PLE` | on / off | Mac | v0.2.16 | - |
+ | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
+-| `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-07-v100-decode-kernels/README.md) |
+-| `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
++| `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [OLDER_GPUS.md](OLDER_GPUS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md) |
++| `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
+ | `STRATA_MTP_BATCH_F16` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
+ | `STRATA_MTP_BATCH_RING` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
+ | `STRATA_NAN_GUARD` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+@@ -563,11 +565,11 @@ version made it the default.
+ | `STRATA_NO_IQ512` | on / off | CPU | v0.2.16 | - |
+ | `STRATA_NO_KQ512` | on / off | CPU | v0.2.17 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_NUMA_CARD` | text | NVIDIA and AMD | v0.2.16 | - |
+-| `STRATA_NUMA_POOL` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+-| `STRATA_NUMA_SPLIT` | text | NVIDIA and AMD, CPU | v0.2.16 | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
++| `STRATA_NUMA_POOL` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [DETAILS.md](DETAILS.md) |
++| `STRATA_NUMA_SPLIT` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_NV_CHUNK` | on / off | NVIDIA | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PF_FUSED_IQ2X` | text | AMD | v0.2.16 | - |
+-| `STRATA_PF_FUSED_KQ` | text | NVIDIA and AMD | v0.2.16 | [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md), [QUANTS.md](QUANTS.md), [STRIX_HALO.md](STRIX_HALO.md) |
++| `STRATA_PF_FUSED_KQ` | on / off | NVIDIA and AMD | v0.2.16 | [QUANTS.md](QUANTS.md), [STRIX_HALO.md](STRIX_HALO.md), [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
+ | `STRATA_PF_FUSED_Q50` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_PF_FUSED_SM75_IQ` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_PF_FUSED_SM75_KQ` | on / off | NVIDIA and AMD | v0.2.16 | - |
+@@ -582,7 +584,7 @@ version made it the default.
+ | `STRATA_PLE_AUTO_MMAP` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_CPU_SHARE_AUTO` | text | NVIDIA and AMD | v0.2.17 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_PREFILL_LOAN_WALK` | on / off | NVIDIA and AMD | v0.2.16 | - |
+-| `STRATA_PREFILL_STREAM_MIN` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [STRIX_HALO.md](STRIX_HALO.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
++| `STRATA_PREFILL_STREAM_MIN` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
+ | `STRATA_PREFILL_TAIL_LOAN` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_PROMPT_ATTN_ESIMD` | number | Intel Arc | v0.2.16 | - |
+ | `STRATA_PROMPT_ATTN_OLD` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
+@@ -594,18 +596,18 @@ version made it the default.
+ | `STRATA_QSA_FUSE_NR` | on / off | NVIDIA and AMD | v0.2.16 | - |
+ | `STRATA_RDNA_KQ_ALL` | on / off | NVIDIA and AMD | v0.2.19 | - |
+ | `STRATA_REMOTE_SPIN` | on / off | NVIDIA, AMD, Intel Arc | v0.2.16 | - |
+-| `STRATA_RESIDENT_PIN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
+-| `STRATA_RING_BYTES` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-04-community-rtx-4080s-iq3s/README.md), [README.md](bench-results/2026-10-04-community-rx-6800-windows/README.md) |
++| `STRATA_RESIDENT_PIN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
++| `STRATA_RING_BYTES` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-04-community-rx-6800-windows/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-7900-gre/README.md) |
+ | `STRATA_S2_SWIGLU_Q8` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
+-| `STRATA_SCORES_THREAD` | number | NVIDIA and AMD | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_SCORES_THREAD` | number | NVIDIA and AMD | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_SELECT_OLD` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
+ | `STRATA_SM60_TABLE` | number | NVIDIA and AMD | v0.2.16 | [OLDER_GPUS.md](OLDER_GPUS.md) |
+-| `STRATA_SM70_PERF` | text | NVIDIA and AMD | v0.2.20 | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_SM70_PERF` | text | NVIDIA and AMD | v0.2.20 | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_SM75_PERF` | text | NVIDIA | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SPLIT_CHUNK16K` | number | NVIDIA and AMD | v0.2.16 | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_SPLIT_FEWER_PCT` | number | NVIDIA and AMD | v0.2.21 | [MULTI_GPU.md](MULTI_GPU.md) |
+ | `STRATA_SPLIT_LEND_RESERVE` | on / off | NVIDIA and AMD | v0.2.22 | [DETAILS.md](DETAILS.md) |
+-| `STRATA_SPLIT_OWN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-02-community-2x5060ti/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-7900-gre/README.md) |
++| `STRATA_SPLIT_OWN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [MULTI_GPU.md](MULTI_GPU.md), [README.md](bench-results/2026-10-02-community-2x5060ti/README.md), [README.md](bench-results/2026-10-09-community-4x-rx-7900-xt/README.md) |
+ | `STRATA_SWITCH_POINT` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+ | `STRATA_SYCL_BF16_DET` | number | Intel Arc | v0.2.16 | - |
+ | `STRATA_SYCL_BMG_ROUTED_EXPERTS` | on / off | Intel Arc | v0.2.20 | [INTEL.md](INTEL.md) |
+@@ -616,12 +618,12 @@ version made it the default.
+ | `STRATA_SYCL_Q2_WORD_EXPAND` | on / off | Intel Arc | v0.2.16 | - |
+ | `STRATA_SYCL_QSA_CHUNK_DOWN` | on / off | Intel Arc | v0.2.16 | - |
+ | `STRATA_SYCL_QSA_VALUE8_K8_VEC` | on / off | Intel Arc | v0.2.16 | - |
+-| `STRATA_TOPK_SAMPLE` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
++| `STRATA_TOPK_SAMPLE` | number | NVIDIA and AMD | v0.2.16 | [NVIDIA_V100.md](NVIDIA_V100.md), [DETAILS.md](DETAILS.md) |
+ | `STRATA_TOPK_SPLIT` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+-| `STRATA_TOPK_STREAM` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
++| `STRATA_TOPK_STREAM` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [AMD_HIP.md](AMD_HIP.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+ | `STRATA_TQ_STAGE` | on / off | NVIDIA and AMD | v0.2.16 | [GYRO.md](GYRO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+-| `STRATA_UMA` | on / off | Intel Arc | v0.2.20 | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
++| `STRATA_UMA` | on / off | Intel Arc | v0.2.20 | [INTEL_ARC.md](INTEL_ARC.md), [INTEL.md](INTEL.md) |
+ | `STRATA_UMA_PIN_CAP` | on / off | AMD | v0.2.16 | [BATCHING.md](BATCHING.md) |
+-| `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [STRIX_HALO.md](STRIX_HALO.md) |
++| `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | v0.2.16 | [STRIX_HALO.md](STRIX_HALO.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
+ | `STRATA_WDDM_SHARED_RESERVE_MIB` | number | NVIDIA and AMD | v0.2.17 | - |
+ | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
+diff --git a/engine/src/inkling2/hip/CMakeLists.txt b/engine/src/inkling2/hip/CMakeLists.txt
+index 814e8924b..709c76798 100644
+--- a/engine/src/inkling2/hip/CMakeLists.txt
++++ b/engine/src/inkling2/hip/CMakeLists.txt
+@@ -71,6 +71,7 @@ if(WIN32)
+   endif()
+ endif()
+ 
++set(_ink_hip_dep "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_backend.d")
+ add_custom_command(
+   OUTPUT "${_ink_hip_obj}"
+   COMMAND "${STRATA_HIP_CXX}" -x hip -c -O3 -std=c++20
+@@ -79,6 +80,7 @@ add_custom_command(
+           ${_ink_hip_inc}
+           -DINKLING_ENABLE_HIP=1
+           -Wall -Wextra -Wno-unused-function -Wno-unused-result
++          -MD -MF "${_ink_hip_dep}" -MT "${_ink_hip_obj}"
+           "${_ink_hip_src}" -o "${_ink_hip_obj}"
+   DEPENDS "${_ink_hip_src}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../ink_gguf_transcode.h"
+@@ -86,6 +88,12 @@ add_custom_command(
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_codecs.hip.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_iq_codecs.hip.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_gemm.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_trunk_attn.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_q8g32_fast.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_moe_requant.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_sf4_moe_pipe.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_v2.hip.h"
++          "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_promote_policy.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/ink_iq_grids.cuh"
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_ops.hip.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_tree.hip.h"
+@@ -104,6 +112,7 @@ add_custom_command(
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_strixhalo_megakernel.hip.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_df2.hip.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/hip_uma_guard.hpp"
++  DEPFILE "${_ink_hip_dep}"
+   COMMENT "Compiling strata-inkling multi-gen HIP backend (${STRATA_HIP_ARCHS})"
+   VERBATIM
+ )
+diff --git a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+index 8ac77e492..a0cc00ae8 100644
+--- a/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
++++ b/engine/src/inkling2/hip/ink_hip_backend.hip.cpp
+@@ -17,7 +17,9 @@
+ #include "ink_vision.h"
+ #include "ink_hip_ops.hip.h"
+ #include "ink_hip_rdna2_trunk_attn.hip.h"
++#include "ink_hip_rdna2_q8g32_fast.hip.h"
+ #include "ink_hip_rdna2_moe_requant.hip.h"
++#include "ink_hip_rdna2_sf4_moe_pipe.hip.h"
+ #include "ink_hip_tree.hip.h"
+ #include "ink_hip_moe_topup.hip.h"
+ #include "ink_hip_blaslt.hpp"
+@@ -2049,6 +2051,11 @@ public:
+         // part of the experts on the host (hybrid path): a verify row costs more there (the host experts of every row run on the CPU / over the link), so the window model takes a larger
+         // MoE share (RX 6700 XT, SQ-10: json +18%, prose / code +2% against 4.2; the all-GPU 7900 XT is flat between 2 and 8)
+         if (has_df2_ && !df2_ratio_set_ && total_all_exp_bytes > vram_budget) df2_ratio_ = 8.0;
++        else if (has_df2_ && !df2_ratio_set_ && !df2_ratio_force_cal_ && rdna2_tier_ == 3) {
++            df2_ratio_ = 6.5;
++            df2_ratio_set_ = true;
++            std::fprintf(stderr, "[ink-hip] DFlash 2 window ratio %.2f (RDNA2 All-SF4 default)\n", df2_ratio_);
++        }
+         size_t hybrid_cache_budget = 0;
+         size_t static_vram_budget = vram_budget;
+         if (total_all_exp_bytes > vram_budget && max_exp_bytes > 0) {
+@@ -3787,7 +3794,11 @@ public:
+                                      (d_aq_rows != nullptr && d_as_rows != nullptr), d_aq_rows, d_as_rows);
+             };
+         }
+-        if (const char* e = std::getenv("STRATA_INK_DFLASH2_RATIO"); e && *e && std::atof(e) > 0.0) { df2_ratio_ = std::atof(e); df2_ratio_set_ = true; }
++        if (const char* e = std::getenv("STRATA_INK_DFLASH2_RATIO"); e && *e) {
++            const double v = std::atof(e);
++            if (v > 0.0) { df2_ratio_ = v; df2_ratio_set_ = true; }
++            else if (e[0] == '0') { df2_ratio_force_cal_ = true; }
++        }
+         else if (opts.spec_cost > 0.0) { df2_ratio_ = opts.spec_cost; df2_ratio_set_ = true; }
+         if (opts.spec_plain > 0.0) df2_plain_ = opts.spec_plain;
+         if (const char* e = std::getenv("STRATA_INK_DFLASH2_PLAIN"); e && *e) df2_plain_ = std::atof(e);
+@@ -8073,6 +8084,15 @@ private:
+         sink_done = false;
+         kvdyn_done = false;
+         const auto& qm = rdna2_q8g32_qkvrg_[ip];
++        if (rdna2_q8g32_fast_) {
++            rdna2::launch_q8g32_qkvrg_fast(
++                qm, q_in, three_in ? k_in : nullptr, three_in ? v_in : nullptr,
++                xq, xs, xp, w_sink, w_kd, w_vd,
++                q, r_raw, gatea, k_raw, v_raw,
++                sink_is_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
++                B, q_dim, r_dim, kv_dim, ns, ndyn, D, &sink_done, &kvdyn_done, stream_);
++            return;
++        }
+         const int n_ins = three_in ? 3 : 1;
+         const int nb32 = D >> 5;
+         rdna2::k_rdna2_quant_act_q8_g32_pin<<<dim3((nb32 + 7) / 8, B, n_ins), 256, 0, stream_>>>(
+@@ -8108,6 +8128,13 @@ private:
+             return;
+         }
+         const auto& wm = rdna2_q8g32_wo_[ip];
++        if (rdna2_q8g32_fast_) {
++            (void)rdna2::launch_q8g32_wo_fast(
++                wm, aout, xq, xs, xp, oproj,
++                sconv_w, slot_ids, hist_visit, cur_inout, bsave_out,
++                B, D, q_dim, fuse_post, stream_);
++            return;
++        }
+         const int nb32 = q_dim >> 5;
+         rdna2::k_rdna2_quant_act_q8_g32_pin<<<dim3((nb32 + 7) / 8, B, 1), 256, 0, stream_>>>(
+             aout, nullptr, nullptr, xq, xs, xp, B, q_dim, wm.pin_col);
+@@ -10570,7 +10597,8 @@ private:
+                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                    reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                                    cur, bsave, r9700_any_quant_aout);
+-            } else if (use_rdna2_q8_wo && rdna2_q8_trunk_ready_ && B <= 16 && all_distinct_slots && rec_slot < 0 && q_dim <= 3072) {
++            } else if (use_rdna2_q8_wo && (rdna2_q8_trunk_ready_ || (rdna2_q8g32_trunk_ready_ && rdna2_q8g32_fast_)) &&
++                       B <= 16 && all_distinct_slots && rec_slot < 0 && q_dim <= 3072) {
+                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                 float* bsave = nullptr;
+                 if (ip % c_.block_size == 0) {
+@@ -11167,19 +11195,27 @@ private:
+                 const size_t mp_g0 = moe_prof_.armed ? moe_prof_.mark(stream_) : 0;
+                 const int nb16_x = B * (D >> 4);
+                 k_quant_f32_to_q8_16<<<(nb16_x + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16_x);
+-                if (rdna2_tier_ >= 1) {
++                if (rdna2_tier_ >= 1 && rdna2_sf4_pipe_) {
++                    k_moe_grouped_w13_situ_q8_rdna2_sf4_i8_pipe<<<dim3((2 * c_.inter + 127) / 128, max_tiles), 256, 0, stream_>>>(
++                        d_exps, d_off, d_btk, d_tiles, xq, xd, aq, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
++                    pmark(7);
++                    k_moe_grouped_w2_rdna2_sf4_i8_pipe<<<dim3((D + 127) / 128, max_tiles), 256, 0, stream_>>>(
++                        d_exps, d_off, d_tiles, aq, ad, d_by, D, c_.inter);
++                } else if (rdna2_tier_ >= 1) {
+                     k_moe_grouped_w13_situ_q8_rdna2_sf4_i8<<<dim3((2 * c_.inter + 127) / 128, max_tiles), 256, 0, stream_>>>(
+                         d_exps, d_off, d_btk, d_tiles, xq, xd, aq, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                     pmark(7);
++                    k_moe_grouped_w2_rdna2_sf4_i8<<<dim3((D + 127) / 128, max_tiles), 256, 0, stream_>>>(
++                        d_exps, d_off, d_tiles, aq, ad, d_by, D, c_.inter);
+                 } else {
+                     k_moe_grouped_w13_situ_rdna2_sf4_i8<<<dim3((2 * c_.inter + 127) / 128, max_tiles), 256, 0, stream_>>>(
+                         d_exps, d_off, d_btk, d_tiles, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                     pmark(7);
+                     const int nb16_a = tot_pairs * (c_.inter >> 4);
+                     k_quant_f16_to_q8_16<<<(nb16_a + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16_a);
++                    k_moe_grouped_w2_rdna2_sf4_i8<<<dim3((D + 127) / 128, max_tiles), 256, 0, stream_>>>(
++                        d_exps, d_off, d_tiles, aq, ad, d_by, D, c_.inter);
+                 }
+-                k_moe_grouped_w2_rdna2_sf4_i8<<<dim3((D + 127) / 128, max_tiles), 256, 0, stream_>>>(
+-                    d_exps, d_off, d_tiles, aq, ad, d_by, D, c_.inter);
+                 if (moe_prof_.armed) {
+                     moe_prof_.seg(2, mp_g0, moe_prof_.mark(stream_));
+                     moe_prof_.calls += 2;
+@@ -16000,6 +16036,8 @@ private:
+         return rdna2_tier_ <= 1;
+     }
+     bool rdna2_sf4_i8_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_SF4_I8"); return !(e && e[0] == '0'); }();
++    bool rdna2_q8g32_fast_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_Q8G32_FAST"); return !(e && e[0] == '0'); }();
++    bool rdna2_sf4_pipe_ = [] { const char* e = std::getenv("STRATA_INK_RDNA2_SF4_PIPE"); return !(e && e[0] == '0'); }();
+     bool use_i8_moe_wmma_ = true;
+     KvDtype default_kv_dtype_ = KvDtype::FP16;
+     bool has_dspark_ = false;
+@@ -16007,6 +16045,7 @@ private:
+     std::unique_ptr<strata::ink::InkHipDFlash2> df2_;
+     double df2_ratio_ = 4.2;                                 // MoE share of a verify step in the window-size model (--draft-cost / STRATA_INK_DFLASH2_RATIO); 8 when part of the experts is on the host
+     bool df2_ratio_set_ = false;
++    bool df2_ratio_force_cal_ = false;                       // STRATA_INK_DFLASH2_RATIO=0 explicitly opts out of tier-3 6.5 ratio default back to kVerifyMsRdna2
+     std::vector<int> df2_skip_, df2_plain_run_;              // per slot: steps left without a draft after plain decisions
+     bool df2_noskip_ = std::getenv("STRATA_INK_DFLASH2_NOSKIP") != nullptr;
+     bool df2_trace_ = std::getenv("STRATA_INK_DFLASH2_TRACE") != nullptr;   // one line per draft: position, window, confidences, ids
+diff --git a/engine/src/inkling2/hip/ink_hip_rdna2_q8g32_fast.hip.h b/engine/src/inkling2/hip/ink_hip_rdna2_q8g32_fast.hip.h
+new file mode 100644
+index 000000000..81ca46517
+--- /dev/null
++++ b/engine/src/inkling2/hip/ink_hip_rdna2_q8g32_fast.hip.h
+@@ -0,0 +1,895 @@
++// engine/src/inkling2/hip/ink_hip_rdna2_q8g32_fast.hip.h
++// RDNA2 (gfx103x) Full-Parity Fast Q8_g32 Trunk Kernels:
++//   - LDS-cached skinny QKVRG GEMV (+ fused FP32 sinks / k_dyn / v_dyn)
++//   - LDS-cached skinny WO GEMV (+ optional fused attn_sconv / BF16 history shift / bsave)
++//   - Double-buffered software-pipelined 64x128x32 sdot4 prefill GEMM (14 KiB LDS, 0 spill)
++// MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <hip/hip_runtime.h>
++
++#include "ink_hip_common.hip.h"
++#include "ink_hip_rdna2_trunk_attn.hip.h"
++
++namespace strata::inkling2::hip::rdna2 {
++
++// =================================================================================================
++// 1. Fused Q8_g32 QKVRG + Exact FP32 Sink/KDyn/VDyn Skinny GEMV (M <= 16, K <= 2304)
++//    8 output rows/CTA x 16 lanes/row, LDS-cached sXq/sXs/sXp, 1x weight load reused across MC rows.
++//    Grid: ((tot_n + 7) / 8 + (ns + 2*ndyn + 3) / 4, (M + MC - 1) / MC), Block: 128
++// =================================================================================================
++template <int MC, bool THREE_IN>
++__global__ void __launch_bounds__(128, (MC <= 4) ? 4 : 2) k_rdna2_q8g32_gemv_qkvrg(
++    const int8_t* __restrict__ W_q8,       // [tot_n, K]
++    const half_t* __restrict__ W_sc,       // [tot_n, K/32]
++    const float* __restrict__ W_pin,       // [tot_n] or nullptr
++    const int8_t* __restrict__ X_q8,       // [THREE_IN ? 3*M : M, K]
++    const float* __restrict__ X_sc,        // [THREE_IN ? 3*M : M, K/32]
++    const float* __restrict__ X_pin,       // [THREE_IN ? 3*M : M] or nullptr
++    const float* __restrict__ q_in_f32,    // exact FP32 sinks
++    const float* __restrict__ k_in_f32,    // exact FP32 k_dyn
++    const float* __restrict__ v_in_f32,    // exact FP32 v_dyn
++    const float* __restrict__ W_sink,      // [ns, K] or nullptr
++    const float* __restrict__ W_kdyn,      // [ndyn, K] or nullptr
++    const float* __restrict__ W_vdyn,      // [ndyn, K] or nullptr
++    float* __restrict__ q_out,
++    float* __restrict__ r_out,
++    float* __restrict__ g_out,
++    float* __restrict__ k_out,
++    float* __restrict__ v_out,
++    float* __restrict__ sinks_out,
++    float* __restrict__ kdyn_out,
++    float* __restrict__ vdyn_out,
++    int M, int q_dim, int r_dim, int kv_dim, int ns, int ndyn, int K) {
++    static_assert(MC >= 1 && MC <= 16, "MC must be in [1, 16]");
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int wave = tid >> 5;
++    const int lane = tid & 31;
++    const int m0 = static_cast<int>(blockIdx.y) * MC;
++    const int mrows = min(MC, M - m0);
++    if (mrows <= 0) return;
++
++    const int qrg_n = 2 * q_dim + r_dim;
++    const int tot_n = qrg_n + 2 * kv_dim;
++    const int aux_blks = (ns + 2 * ndyn + 3) >> 2;
++
++    if (static_cast<int>(blockIdx.x) < aux_blks) {
++        const int aux = static_cast<int>(blockIdx.x) * 4 + wave;
++        if (aux >= ns + 2 * ndyn) return;
++        const float* w_f32 = nullptr;
++        const float* x_f32 = nullptr;
++        float* y_f32 = nullptr;
++        int out_stride = 0, out_col = 0;
++        if (aux < ns) {
++            if (!W_sink || !sinks_out) return;
++            out_col = aux;
++            out_stride = ns;
++            w_f32 = W_sink + static_cast<size_t>(out_col) * K;
++            x_f32 = q_in_f32;
++            y_f32 = sinks_out;
++        } else if (aux < ns + ndyn) {
++            if (!W_kdyn || !kdyn_out) return;
++            out_col = aux - ns;
++            out_stride = ndyn;
++            w_f32 = W_kdyn + static_cast<size_t>(out_col) * K;
++            x_f32 = THREE_IN ? k_in_f32 : q_in_f32;
++            y_f32 = kdyn_out;
++        } else {
++            if (!W_vdyn || !vdyn_out) return;
++            out_col = aux - (ns + ndyn);
++            out_stride = ndyn;
++            w_f32 = W_vdyn + static_cast<size_t>(out_col) * K;
++            x_f32 = THREE_IN ? v_in_f32 : q_in_f32;
++            y_f32 = vdyn_out;
++        }
++
++        float acc[MC];
++#pragma unroll
++        for (int m = 0; m < MC; ++m) acc[m] = 0.0f;
++
++        const int k4 = K >> 2;
++        const float4* w4 = reinterpret_cast<const float4*>(w_f32);
++        for (int c = lane; c < k4; c += 32) {
++            const float4 wv = w4[c];
++#pragma unroll
++            for (int m = 0; m < MC; ++m) {
++                if (m < mrows) {
++                    const float4 xv = reinterpret_cast<const float4*>(x_f32 + static_cast<size_t>(m0 + m) * K)[c];
++                    acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
++                }
++            }
++        }
++#pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            const float s = wave32_sum(acc[m]);
++            if (lane == 0 && m < mrows) {
++                y_f32[static_cast<size_t>(m0 + m) * out_stride + out_col] = s;
++            }
++        }
++        return;
++    }
++
++    if (K <= 0 || K > 2304) return;
++
++    __shared__ alignas(16) int8_t sXq[MC * 2304];
++    __shared__ alignas(16) float  sXs[MC * 72];
++    __shared__ float sXp[MC];
++
++    const int main_bx = static_cast<int>(blockIdx.x) - aux_blks;
++    const int row0 = main_bx * 8;
++    const int sub8 = tid >> 4;
++    const int sl = tid & 15;
++    const int row = row0 + sub8;
++    const int nb32 = K >> 5;
++
++    int in_sel = 0;
++    if constexpr (THREE_IN) {
++        if (row0 >= qrg_n + kv_dim) in_sel = 2;
++        else if (row0 >= qrg_n) in_sel = 1;
++    }
++    const size_t x_row0 = static_cast<size_t>(in_sel) * M + m0;
++    {
++        const uint4* src = reinterpret_cast<const uint4*>(X_q8 + x_row0 * K);
++        uint4* dst = reinterpret_cast<uint4*>(sXq);
++        const int n16 = (mrows * K) >> 4;
++        for (int i = tid; i < n16; i += 128) {
++            dst[i] = src[i];
++        }
++
++        const float* sc_src = X_sc + x_row0 * nb32;
++        const int n_sc = mrows * nb32;
++        for (int i = tid; i < n_sc; i += 128) {
++            sXs[i] = sc_src[i];
++        }
++
++        if (tid < mrows) {
++            sXp[tid] = (X_pin != nullptr) ? X_pin[x_row0 + tid] : 0.0f;
++        }
++    }
++    __syncthreads();
++    if (row >= tot_n) return;
++
++    const uint4* w16 = reinterpret_cast<const uint4*>(W_q8 + static_cast<size_t>(row) * K);
++    const half_t* wsc_row = W_sc + static_cast<size_t>(row) * nb32;
++    const float wpin = (W_pin != nullptr) ? W_pin[row] : 0.0f;
++
++    float acc[MC];
++#pragma unroll
++    for (int m = 0; m < MC; ++m) acc[m] = 0.0f;
++
++    for (int g = sl; g < nb32; g += 16) {
++        const uint4 w0 = w16[2 * g + 0];
++        const uint4 w1 = w16[2 * g + 1];
++        const float wsc = static_cast<float>(wsc_row[g]);
++#pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            if (m < mrows) {
++                const uint4* aq = reinterpret_cast<const uint4*>(sXq + m * K + (g << 5));
++                const uint4 a0 = aq[0];
++                const uint4 a1 = aq[1];
++                int32_t d = sdot4_i32(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
++                d = sdot4_i32(static_cast<int>(w0.y), static_cast<int>(a0.y), d);
++                d = sdot4_i32(static_cast<int>(w0.z), static_cast<int>(a0.z), d);
++                d = sdot4_i32(static_cast<int>(w0.w), static_cast<int>(a0.w), d);
++                d = sdot4_i32(static_cast<int>(w1.x), static_cast<int>(a1.x), d);
++                d = sdot4_i32(static_cast<int>(w1.y), static_cast<int>(a1.y), d);
++                d = sdot4_i32(static_cast<int>(w1.z), static_cast<int>(a1.z), d);
++                d = sdot4_i32(static_cast<int>(w1.w), static_cast<int>(a1.w), d);
++                acc[m] = fmaf(static_cast<float>(d), wsc * sXs[m * nb32 + g], acc[m]);
++            }
++        }
++    }
++
++    float* dst_ptr = nullptr;
++    int dst_stride = 0, dst_col = 0;
++    if (row < q_dim) {
++        dst_ptr = q_out;
++        dst_stride = q_dim;
++        dst_col = row;
++    } else if (row < q_dim + r_dim) {
++        dst_ptr = r_out;
++        dst_stride = r_dim;
++        dst_col = row - q_dim;
++    } else if (row < qrg_n) {
++        dst_ptr = g_out;
++        dst_stride = q_dim;
++        dst_col = row - (q_dim + r_dim);
++    } else if (row < qrg_n + kv_dim) {
++        dst_ptr = k_out;
++        dst_stride = kv_dim;
++        dst_col = row - qrg_n;
++    } else {
++        dst_ptr = v_out;
++        dst_stride = kv_dim;
++        dst_col = row - (qrg_n + kv_dim);
++    }
++
++#pragma unroll
++    for (int m = 0; m < MC; ++m) {
++        float s = acc[m];
++        s += __shfl_xor(s, 8, 32);
++        s += __shfl_xor(s, 4, 32);
++        s += __shfl_xor(s, 2, 32);
++        s += __shfl_xor(s, 1, 32);
++        if (sl == 0 && m < mrows && dst_ptr != nullptr) {
++            dst_ptr[static_cast<size_t>(m0 + m) * dst_stride + dst_col] =
++                fmaf(wpin, sXp[m], s);
++        }
++    }
++}
++
++// =================================================================================================
++// 2. Fused Q8_g32 WO + Optional attn_sconv/BF16-history/residual Skinny GEMV (M <= 16, K <= MAX_K)
++//    4 output rows/CTA x 16 lanes/row, 64 threads (2 Wave32s).
++//    Grid: ((N + 3) / 4, (M + MC - 1) / MC), Block: 64
++// =================================================================================================
++template <int MC, bool FUSE_POST, int MAX_K = 3072>
++__global__ void __launch_bounds__(64) k_rdna2_q8g32_gemv_wo(
++    const int8_t* __restrict__ W_q8,       // [N, K]
++    const half_t* __restrict__ W_sc,       // [N, K/32]
++    const float* __restrict__ W_pin,       // [N] or nullptr
++    const int8_t* __restrict__ X_q8,       // [M, K]
++    const float* __restrict__ X_sc,        // [M, K/32]
++    const float* __restrict__ X_pin,       // [M] or nullptr
++    float* __restrict__ oproj_out,         // [M, N] used when !FUSE_POST
++    const float* __restrict__ sconv_w,     // [N, 4] used when FUSE_POST
++    const int32_t* __restrict__ slot_ids,  // [M] used when FUSE_POST
++    uint16_t* __restrict__ hist_visit,     // [max_slots, 3, N] used when FUSE_POST
++    float* __restrict__ cur_inout,         // [M, N] used when FUSE_POST
++    float* __restrict__ bsave_out,         // [M, N] or nullptr
++    int M, int N, int K) {
++    static_assert(MC >= 1 && MC <= 16, "MC must be in [1, 16]");
++    static_assert((MAX_K & 31) == 0, "MAX_K must be a multiple of 32");
++
++    __shared__ alignas(16) int8_t sXq[MC * MAX_K];
++    __shared__ alignas(16) float  sXs[MC * (MAX_K >> 5)];
++    __shared__ float sXp[MC];
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int sub4 = tid >> 4;
++    const int sl = tid & 15;
++    const int m0 = static_cast<int>(blockIdx.y) * MC;
++    const int mrows = min(MC, M - m0);
++    if (mrows <= 0 || K <= 0 || K > MAX_K) return;
++
++    const int nb32 = K >> 5;
++    {
++        const uint4* src = reinterpret_cast<const uint4*>(X_q8 + static_cast<size_t>(m0) * K);
++        uint4* dst = reinterpret_cast<uint4*>(sXq);
++        const int n16 = (mrows * K) >> 4;
++        for (int i = tid; i < n16; i += 64) {
++            dst[i] = src[i];
++        }
++
++        const float* sc_src = X_sc + static_cast<size_t>(m0) * nb32;
++        const int n_sc = mrows * nb32;
++        for (int i = tid; i < n_sc; i += 64) {
++            sXs[i] = sc_src[i];
++        }
++
++        if (tid < mrows) {
++            sXp[tid] = (X_pin != nullptr) ? X_pin[m0 + tid] : 0.0f;
++        }
++    }
++    __syncthreads();
++
++    const int row = static_cast<int>(blockIdx.x) * 4 + sub4;
++    if (row >= N) return;
++
++    const uint4* w16 = reinterpret_cast<const uint4*>(W_q8 + static_cast<size_t>(row) * K);
++    const half_t* wsc_row = W_sc + static_cast<size_t>(row) * nb32;
++    const float wpin = (W_pin != nullptr) ? W_pin[row] : 0.0f;
++
++    float acc[MC];
++#pragma unroll
++    for (int m = 0; m < MC; ++m) acc[m] = 0.0f;
++
++    for (int g = sl; g < nb32; g += 16) {
++        const uint4 w0 = w16[2 * g + 0];
++        const uint4 w1 = w16[2 * g + 1];
++        const float wsc = static_cast<float>(wsc_row[g]);
++#pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            if (m < mrows) {
++                const uint4* aq = reinterpret_cast<const uint4*>(sXq + m * K + (g << 5));
++                const uint4 a0 = aq[0];
++                const uint4 a1 = aq[1];
++                int32_t d = sdot4_i32(static_cast<int>(w0.x), static_cast<int>(a0.x), 0);
++                d = sdot4_i32(static_cast<int>(w0.y), static_cast<int>(a0.y), d);
++                d = sdot4_i32(static_cast<int>(w0.z), static_cast<int>(a0.z), d);
++                d = sdot4_i32(static_cast<int>(w0.w), static_cast<int>(a0.w), d);
++                d = sdot4_i32(static_cast<int>(w1.x), static_cast<int>(a1.x), d);
++                d = sdot4_i32(static_cast<int>(w1.y), static_cast<int>(a1.y), d);
++                d = sdot4_i32(static_cast<int>(w1.z), static_cast<int>(a1.z), d);
++                d = sdot4_i32(static_cast<int>(w1.w), static_cast<int>(a1.w), d);
++                acc[m] = fmaf(static_cast<float>(d), wsc * sXs[m * nb32 + g], acc[m]);
++            }
++        }
++    }
++
++    float4 sw4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if constexpr (FUSE_POST) {
++        if (sl == 0) {
++            sw4 = *reinterpret_cast<const float4*>(sconv_w + static_cast<size_t>(row) * 4);
++        }
++    }
++
++#pragma unroll
++    for (int m = 0; m < MC; ++m) {
++        float s = acc[m];
++        s += __shfl_xor(s, 8, 32);
++        s += __shfl_xor(s, 4, 32);
++        s += __shfl_xor(s, 2, 32);
++        s += __shfl_xor(s, 1, 32);
++        if (sl == 0 && m < mrows) {
++            const int gm = m0 + m;
++            const float x0 = fmaf(wpin, sXp[m], s);
++            if constexpr (FUSE_POST) {
++                const int slot = slot_ids[gm];
++                uint16_t* h = hist_visit + static_cast<size_t>(slot) * 3 * N + row;
++                const uint16_t b0 = h[0], b1 = h[N], b2 = h[2 * N];
++                const float y = (x0 + sw4.x * bf16_to_f32(b0) + sw4.y * bf16_to_f32(b1) +
++                                 sw4.z * bf16_to_f32(b2) + sw4.w * x0) * 0.44721359549995793f;
++                h[0] = b1;
++                h[N] = b2;
++                h[2 * N] = f32_to_bf16(x0);
++                const size_t idx = static_cast<size_t>(gm) * N + row;
++                if (bsave_out != nullptr) {
++                    bsave_out[idx] = cur_inout[idx];
++                    cur_inout[idx] = y;
++                } else {
++                    cur_inout[idx] += y;
++                }
++            } else {
++                oproj_out[static_cast<size_t>(gm) * N + row] = x0;
++            }
++        }
++    }
++}
++
++// =================================================================================================
++// 3. Double-Buffered Software-Pipelined 64x128x32 Q8_g32 Wave32 sdot4 GEMM (Prefill, M > 16)
++//    4x8 register tile per thread, 14 KiB LDS (<= 16 KiB -> max WGP occupancy), 1 sync per K-tile.
++//    Grid: ((N + 127) / 128, (M + 63) / 64), Block: 256
++// =================================================================================================
++struct alignas(16) Q8G32Gemm64x128DbLds {
++    alignas(16) int32_t sA[2][8][68];   // 4,352 B
++    alignas(16) int32_t sB[2][8][132];  // 8,448 B
++    alignas(16) float   sAs[2][64];     //   512 B
++    alignas(16) float   sBs[2][128];    // 1,024 B
++};
++static_assert(sizeof(Q8G32Gemm64x128DbLds) == 14336, "Unexpected Q8_g32 64x128 DB LDS size");
++
++template <bool SPLIT_QKVRG, bool THREE_IN>
++__global__ void __launch_bounds__(256) k_rdna2_q8g32_gemm_64x128_sdot4_db(
++    const int8_t* __restrict__ A,
++    const int8_t* __restrict__ B,
++    const float* __restrict__ A_sc,       // [THREE_IN ? 3*M : M, K/32]
++    const half_t* __restrict__ B_sc,      // [N, K/32]
++    const float* __restrict__ x_pin,
++    const float* __restrict__ w_pin,
++    const float* __restrict__ bias,
++    float* __restrict__ Y,
++    float* __restrict__ q_out,
++    float* __restrict__ r_out,
++    float* __restrict__ g_out,
++    float* __restrict__ k_out,
++    float* __restrict__ v_out,
++    int M, int N, int K,
++    int q_dim, int r_dim, int kv_dim) {
++    constexpr int BM = 64;
++    constexpr int BN = 128;
++    constexpr int BK4 = 8;
++    constexpr int GROUP_M = 8;
++
++    const int nb32 = K >> 5;
++    if (M <= 0 || N <= 0 || nb32 <= 0) return;
++
++    __shared__ Q8G32Gemm64x128DbLds lds;
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int ty = tid >> 4;   // 0..15
++    const int tx = tid & 15;   // 0..15
++
++    // L2 cache-friendly GROUP_M=8 CTA swizzle over 2D grid ((N+127)/128, (M+63)/64)
++    const int num_pid_n = static_cast<int>(gridDim.x);
++    const int num_pid_m = static_cast<int>(gridDim.y);
++    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
++    const int num_pid_in_group = GROUP_M * num_pid_n;
++    const int group_id = pid / num_pid_in_group;
++    const int first_pid_m = group_id * GROUP_M;
++    const int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
++    const int pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
++    const int pid_n = (pid % num_pid_in_group) / group_size_m;
++
++    const int m_blk = pid_m * BM;
++    const int n_blk = pid_n * BN;
++
++    const int qrg_n = 2 * q_dim + r_dim;
++    int in_sel = 0;
++    if constexpr (THREE_IN) {
++        if (n_blk >= qrg_n + kv_dim) in_sel = 2;
++        else if (n_blk >= qrg_n) in_sel = 1;
++    }
++    const size_t a_row_off = static_cast<size_t>(in_sel) * M;
++    const int K16 = K >> 4;
++    const int4* A4 = reinterpret_cast<const int4*>(A + a_row_off * K);
++    const int4* B4 = reinterpret_cast<const int4*>(B);
++
++    float acc[4][8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            acc[i][j] = 0.0f;
++        }
++    }
++
++    // Cooperative global load mapping:
++    // - A: 64 rows x 2 int4 = 128 int4s (tid 0..127), scales: 64 floats (tid 0..63)
++    // - B: 128 rows x 2 int4 = 256 int4s (tid 0..255), scales: 128 halfs (tid 128..255)
++    const int arow = tid >> 1;      // valid for tid < 128 -> 0..63
++    const int ac16 = tid & 1;       // 0..1
++    const int brow = tid >> 1;      // 0..127
++    const int bc16 = tid & 1;       // 0..1
++    const int ga = m_blk + arow;
++    const int gb = n_blk + brow;
++    const int ga_sc = m_blk + tid;              // valid for tid < 64
++    const int gb_sc = n_blk + (tid - 128);      // valid for tid >= 128
++
++    int4 pa = make_int4(0, 0, 0, 0);
++    int4 pb = make_int4(0, 0, 0, 0);
++    float pas = 0.0f;
++    float pbs = 0.0f;
++
++    auto load_gmem = [&](int g) {
++        if (tid < 128 && ga < M) {
++            pa = A4[static_cast<size_t>(ga) * K16 + g * 2 + ac16];
++        } else {
++            pa = make_int4(0, 0, 0, 0);
++        }
++        if (tid < 64 && ga_sc < M) {
++            pas = A_sc[(a_row_off + ga_sc) * nb32 + g];
++        } else {
++            pas = 0.0f;
++        }
++        if (gb < N) {
++            pb = B4[static_cast<size_t>(gb) * K16 + g * 2 + bc16];
++        } else {
++            pb = make_int4(0, 0, 0, 0);
++        }
++        if (tid >= 128 && gb_sc < N) {
++            pbs = static_cast<float>(B_sc[static_cast<size_t>(gb_sc) * nb32 + g]);
++        } else {
++            pbs = 0.0f;
++        }
++    };
++
++    auto store_lds = [&](int buf) {
++        if (tid < 128) {
++            lds.sA[buf][ac16 * 4 + 0][arow] = pa.x;
++            lds.sA[buf][ac16 * 4 + 1][arow] = pa.y;
++            lds.sA[buf][ac16 * 4 + 2][arow] = pa.z;
++            lds.sA[buf][ac16 * 4 + 3][arow] = pa.w;
++        }
++        if (tid < 64) {
++            lds.sAs[buf][tid] = pas;
++        }
++        lds.sB[buf][bc16 * 4 + 0][brow] = pb.x;
++        lds.sB[buf][bc16 * 4 + 1][brow] = pb.y;
++        lds.sB[buf][bc16 * 4 + 2][brow] = pb.z;
++        lds.sB[buf][bc16 * 4 + 3][brow] = pb.w;
++        if (tid >= 128) {
++            lds.sBs[buf][tid - 128] = pbs;
++        }
++    };
++
++    int buf = 0;
++    load_gmem(0);
++    store_lds(0);
++    __syncthreads();
++
++#pragma unroll 1
++    for (int g = 0; g < nb32; ++g) {
++        if (g + 1 < nb32) {
++            load_gmem(g + 1);
++        }
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++
++        int32_t tile[4][8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                tile[i][j] = 0;
++            }
++        }
++
++#pragma unroll
++        for (int kk = 0; kk < BK4; ++kk) {
++            const int4 av  = *reinterpret_cast<const int4*>(&lds.sA[buf][kk][ty * 4]);
++            const int4 bv0 = *reinterpret_cast<const int4*>(&lds.sB[buf][kk][tx * 4]);
++            const int4 bv1 = *reinterpret_cast<const int4*>(&lds.sB[buf][kk][64 + tx * 4]);
++            const int32_t a[4] = {av.x, av.y, av.z, av.w};
++            const int32_t b[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    tile[i][j] = sdot4_i32(a[i], b[j], tile[i][j]);
++                }
++            }
++        }
++
++        const float4 asv  = *reinterpret_cast<const float4*>(&lds.sAs[buf][ty * 4]);
++        const float4 bsv0 = *reinterpret_cast<const float4*>(&lds.sBs[buf][tx * 4]);
++        const float4 bsv1 = *reinterpret_cast<const float4*>(&lds.sBs[buf][64 + tx * 4]);
++        const float as[4] = {asv.x, asv.y, asv.z, asv.w};
++        const float bs[8] = {bsv0.x, bsv0.y, bsv0.z, bsv0.w, bsv1.x, bsv1.y, bsv1.z, bsv1.w};
++
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                acc[i][j] = fmaf(static_cast<float>(tile[i][j]), as[i] * bs[j], acc[i][j]);
++            }
++        }
++
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++        if (g + 1 < nb32) {
++            const int next_buf = buf ^ 1;
++            store_lds(next_buf);
++            __syncthreads();
++            buf = next_buf;
++        }
++    }
++
++    const float* xp_p = (x_pin != nullptr) ? (x_pin + a_row_off) : nullptr;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int r = m_blk + ty * 4 + i;
++        if (r >= M) continue;
++        const float xp = (xp_p != nullptr) ? xp_p[r] : 0.0f;
++#pragma unroll
++        for (int half = 0; half < 2; ++half) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int c = n_blk + half * 64 + tx * 4 + j;
++                if (c >= N) continue;
++                const float wp = (w_pin != nullptr) ? w_pin[c] : 0.0f;
++                const float val = fmaf(xp, wp, acc[i][half * 4 + j]);
++                if constexpr (SPLIT_QKVRG) {
++                    if (c < q_dim) {
++                        q_out[static_cast<size_t>(r) * q_dim + c] = val;
++                    } else if (c < q_dim + r_dim) {
++                        r_out[static_cast<size_t>(r) * r_dim + (c - q_dim)] = val;
++                    } else if (c < qrg_n) {
++                        g_out[static_cast<size_t>(r) * q_dim + (c - (q_dim + r_dim))] = val;
++                    } else if (c < qrg_n + kv_dim) {
++                        if (k_out != nullptr) k_out[static_cast<size_t>(r) * kv_dim + (c - qrg_n)] = val;
++                    } else {
++                        if (v_out != nullptr) v_out[static_cast<size_t>(r) * kv_dim + (c - (qrg_n + kv_dim))] = val;
++                    }
++                } else {
++                    Y[static_cast<size_t>(r) * N + c] = val + ((bias != nullptr) ? bias[c] : 0.0f);
++                }
++            }
++        }
++    }
++}
++
++// =================================================================================================
++// 4. Host Dispatchers (Drop-in fast Q8_g32 counterparts to launch_q8row_qkvrg & launch_q8row_wo)
++// =================================================================================================
++
++namespace detail {
++
++template <bool THREE_IN>
++inline void dispatch_q8g32_gemv_qkvrg_mc(
++    dim3 grid,
++    hipStream_t stream,
++    const int8_t* W_q8,
++    const half_t* W_sc,
++    const float* W_pin,
++    const int8_t* X_q8,
++    const float* X_sc,
++    const float* X_pin,
++    const float* q_in,
++    const float* k_in,
++    const float* v_in,
++    const float* W_sink,
++    const float* W_kdyn,
++    const float* W_vdyn,
++    float* q_out,
++    float* r_out,
++    float* g_out,
++    float* k_out,
++    float* v_out,
++    float* sinks_out,
++    float* kdyn_out,
++    float* vdyn_out,
++    int M, int q_dim, int r_dim, int kv_dim, int ns, int ndyn, int K) {
++    const dim3 block(128);
++    if (M <= 1) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_qkvrg<1, THREE_IN>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin, q_in, k_in, v_in, W_sink, W_kdyn, W_vdyn,
++            q_out, r_out, g_out, k_out, v_out, sinks_out, kdyn_out, vdyn_out,
++            M, q_dim, r_dim, kv_dim, ns, ndyn, K);
++    } else if (M <= 4) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_qkvrg<4, THREE_IN>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin, q_in, k_in, v_in, W_sink, W_kdyn, W_vdyn,
++            q_out, r_out, g_out, k_out, v_out, sinks_out, kdyn_out, vdyn_out,
++            M, q_dim, r_dim, kv_dim, ns, ndyn, K);
++    } else if (M <= 8) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_qkvrg<8, THREE_IN>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin, q_in, k_in, v_in, W_sink, W_kdyn, W_vdyn,
++            q_out, r_out, g_out, k_out, v_out, sinks_out, kdyn_out, vdyn_out,
++            M, q_dim, r_dim, kv_dim, ns, ndyn, K);
++    } else {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_qkvrg<16, THREE_IN>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin, q_in, k_in, v_in, W_sink, W_kdyn, W_vdyn,
++            q_out, r_out, g_out, k_out, v_out, sinks_out, kdyn_out, vdyn_out,
++            M, q_dim, r_dim, kv_dim, ns, ndyn, K);
++    }
++}
++
++template <bool FUSE_POST>
++inline void dispatch_q8g32_gemv_wo_mc(
++    dim3 grid,
++    hipStream_t stream,
++    const int8_t* W_q8,
++    const half_t* W_sc,
++    const float* W_pin,
++    const int8_t* X_q8,
++    const float* X_sc,
++    const float* X_pin,
++    float* oproj_out,
++    const float* sconv_w,
++    const int32_t* slot_ids,
++    uint16_t* hist_visit,
++    float* cur_inout,
++    float* bsave_out,
++    int M, int N, int K) {
++    const dim3 block(64);
++    if (M <= 1) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_wo<1, FUSE_POST, 3072>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++            oproj_out, sconv_w, slot_ids, hist_visit, cur_inout, bsave_out, M, N, K);
++    } else if (M <= 4) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_wo<4, FUSE_POST, 3072>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++            oproj_out, sconv_w, slot_ids, hist_visit, cur_inout, bsave_out, M, N, K);
++    } else if (M <= 8) {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_wo<8, FUSE_POST, 3072>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++            oproj_out, sconv_w, slot_ids, hist_visit, cur_inout, bsave_out, M, N, K);
++    } else {
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemv_wo<16, FUSE_POST, 3072>), grid, block, 0, stream,
++            W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++            oproj_out, sconv_w, slot_ids, hist_visit, cur_inout, bsave_out, M, N, K);
++    }
++}
++
++}  // namespace detail
++
++inline void launch_q8g32_qkvrg_fast(
++    const Q8G32PinMatrix& W,
++    const float* q_in,
++    const float* k_in,
++    const float* v_in,
++    int8_t* X_q8,
++    float* X_sc,
++    float* X_pin,
++    const float* W_sink,
++    const float* W_kdyn,
++    const float* W_vdyn,
++    float* q_out,
++    float* r_out,
++    float* g_out,
++    float* k_out,
++    float* v_out,
++    float* sinks_out,
++    float* kdyn_out,
++    float* vdyn_out,
++    int M,
++    int q_dim,
++    int r_dim,
++    int kv_dim,
++    int ns,
++    int ndyn,
++    int K,
++    bool* sink_done = nullptr,
++    bool* kvdyn_done = nullptr,
++    hipStream_t stream = nullptr) {
++    if (sink_done != nullptr) *sink_done = false;
++    if (kvdyn_done != nullptr) *kvdyn_done = false;
++    if (M <= 0 || K <= 0 || !W.ready) return;
++
++    const bool three_in = (k_in != nullptr && v_in != nullptr && (k_in != q_in || v_in != q_in));
++    const int nb32 = K >> 5;
++    const int eff_pin = (W.pin_col >= 0 && W.pin_col < K) ? W.pin_col : -1;
++
++    // 1. Dynamic per-32 activation quantization (+ exact outlier column pin)
++    {
++        const dim3 q_grid(static_cast<uint32_t>((nb32 + 7) / 8),
++                          static_cast<uint32_t>(M),
++                          static_cast<uint32_t>(three_in ? 3 : 1));
++        hipLaunchKernelGGL(k_rdna2_quant_act_q8_g32_pin, q_grid, dim3(256), 0, stream,
++            q_in, three_in ? k_in : q_in, three_in ? v_in : q_in,
++            X_q8, X_sc, X_pin, M, K, eff_pin);
++    }
++
++    const auto* W_q8  = reinterpret_cast<const int8_t*>(W.d_q8.dev_ptr);
++    const auto* W_sc  = reinterpret_cast<const half_t*>(W.d_sc.dev_ptr);
++    const auto* W_pin = reinterpret_cast<const float*>(W.d_pin.dev_ptr);
++
++    const int qrg_n = 2 * q_dim + r_dim;
++    const int tot_n = qrg_n + 2 * kv_dim;
++
++    // 2a. Decode & DFlash2 path (M <= 16): LDS-cached GEMV + fused FP32 sink/kdyn/vdyn
++    const bool can_gemv = (M <= 16) && (K <= 2304) &&
++                          (!three_in || (((qrg_n & 7) == 0) && ((kv_dim & 7) == 0)));
++    if (can_gemv) {
++        const bool has_sink = (W_sink != nullptr && sinks_out != nullptr && ns > 0);
++        const bool has_kdyn = (W_kdyn != nullptr && kdyn_out != nullptr && ndyn > 0);
++        const bool has_vdyn = (W_vdyn != nullptr && vdyn_out != nullptr && ndyn > 0);
++        const int ns_eff = has_sink ? ns : 0;
++        const int ndyn_eff = (has_kdyn || has_vdyn) ? ndyn : 0;
++        const int aux_blks = (ns_eff + 2 * ndyn_eff + 3) >> 2;
++        const dim3 grid(static_cast<uint32_t>((tot_n + 7) / 8 + aux_blks), 1u);
++
++        if (three_in) {
++            detail::dispatch_q8g32_gemv_qkvrg_mc<true>(
++                grid, stream, W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++                q_in, k_in, v_in,
++                has_sink ? W_sink : nullptr,
++                has_kdyn ? W_kdyn : nullptr,
++                has_vdyn ? W_vdyn : nullptr,
++                q_out, r_out, g_out, k_out, v_out,
++                sinks_out, kdyn_out, vdyn_out,
++                M, q_dim, r_dim, kv_dim, ns_eff, ndyn_eff, K);
++        } else {
++            detail::dispatch_q8g32_gemv_qkvrg_mc<false>(
++                grid, stream, W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++                q_in, q_in, q_in,
++                has_sink ? W_sink : nullptr,
++                has_kdyn ? W_kdyn : nullptr,
++                has_vdyn ? W_vdyn : nullptr,
++                q_out, r_out, g_out, k_out, v_out,
++                sinks_out, kdyn_out, vdyn_out,
++                M, q_dim, r_dim, kv_dim, ns_eff, ndyn_eff, K);
++        }
++        if (sink_done != nullptr) *sink_done = has_sink;
++        if (kvdyn_done != nullptr) *kvdyn_done = (has_kdyn && has_vdyn);
++        return;
++    }
++
++    // 2b. Prefill path (M > 16): Double-buffered 64x128x32 sdot4 GEMM
++    const uint32_t gm = static_cast<uint32_t>((M + 63) / 64);
++    if (!three_in) {
++        const dim3 grid(static_cast<uint32_t>((tot_n + 127) / 128), gm);
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<true, false>),
++            grid, dim3(256), 0, stream,
++            X_q8, W_q8, X_sc, W_sc, X_pin, W_pin, nullptr, nullptr,
++            q_out, r_out, g_out, k_out, v_out,
++            M, tot_n, K, q_dim, r_dim, kv_dim);
++    } else if (((qrg_n & 127) == 0) && ((kv_dim & 127) == 0)) {
++        const dim3 grid(static_cast<uint32_t>((tot_n + 127) / 128), gm);
++        hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<true, true>),
++            grid, dim3(256), 0, stream,
++            X_q8, W_q8, X_sc, W_sc, X_pin, W_pin, nullptr, nullptr,
++            q_out, r_out, g_out, k_out, v_out,
++            M, tot_n, K, q_dim, r_dim, kv_dim);
++    } else {
++        if (qrg_n > 0) {
++            const dim3 grid_qrg(static_cast<uint32_t>((qrg_n + 127) / 128), gm);
++            hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<true, false>),
++                grid_qrg, dim3(256), 0, stream,
++                X_q8, W_q8, X_sc, W_sc, X_pin, W_pin, nullptr, nullptr,
++                q_out, r_out, g_out, nullptr, nullptr,
++                M, qrg_n, K, q_dim, r_dim, 0);
++        }
++        if (kv_dim > 0 && k_out != nullptr) {
++            const dim3 grid_kv(static_cast<uint32_t>((kv_dim + 127) / 128), gm);
++            hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<false, false>),
++                grid_kv, dim3(256), 0, stream,
++                X_q8 + static_cast<size_t>(M) * K,
++                W_q8 + static_cast<size_t>(qrg_n) * K,
++                X_sc + static_cast<size_t>(M) * nb32,
++                W_sc + static_cast<size_t>(qrg_n) * nb32,
++                (X_pin != nullptr) ? (X_pin + M) : nullptr,
++                (W_pin != nullptr) ? (W_pin + qrg_n) : nullptr,
++                nullptr, k_out,
++                nullptr, nullptr, nullptr, nullptr, nullptr,
++                M, kv_dim, K, 0, 0, 0);
++        }
++        if (kv_dim > 0 && v_out != nullptr) {
++            const dim3 grid_kv(static_cast<uint32_t>((kv_dim + 127) / 128), gm);
++            const size_t v_off = static_cast<size_t>(qrg_n + kv_dim);
++            hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<false, false>),
++                grid_kv, dim3(256), 0, stream,
++                X_q8 + 2 * static_cast<size_t>(M) * K,
++                W_q8 + v_off * K,
++                X_sc + 2 * static_cast<size_t>(M) * nb32,
++                W_sc + v_off * nb32,
++                (X_pin != nullptr) ? (X_pin + 2 * M) : nullptr,
++                (W_pin != nullptr) ? (W_pin + v_off) : nullptr,
++                nullptr, v_out,
++                nullptr, nullptr, nullptr, nullptr, nullptr,
++                M, kv_dim, K, 0, 0, 0);
++        }
++    }
++}
++
++inline bool launch_q8g32_wo_fast(
++    const Q8G32PinMatrix& W,
++    const float* x_in,
++    int8_t* X_q8,
++    float* X_sc,
++    float* X_pin,
++    float* oproj_out,
++    const float* sconv_w,
++    const int32_t* slot_ids,
++    uint16_t* hist_visit,
++    float* cur_inout,
++    float* bsave_out,
++    int M,
++    int N,
++    int K,
++    bool fuse_post,
++    hipStream_t stream = nullptr) {
++    if (M <= 0 || N <= 0 || K <= 0 || !W.ready) return false;
++
++    const int nb32 = K >> 5;
++    const int eff_pin = (W.pin_col >= 0 && W.pin_col < K) ? W.pin_col : -1;
++
++    // 1. Dynamic per-32 activation quantization (+ exact outlier column pin)
++    {
++        const dim3 q_grid(static_cast<uint32_t>((nb32 + 7) / 8),
++                          static_cast<uint32_t>(M),
++                          1u);
++        hipLaunchKernelGGL(k_rdna2_quant_act_q8_g32_pin, q_grid, dim3(256), 0, stream,
++            x_in, x_in, x_in, X_q8, X_sc, X_pin, M, K, eff_pin);
++    }
++
++    const auto* W_q8  = reinterpret_cast<const int8_t*>(W.d_q8.dev_ptr);
++    const auto* W_sc  = reinterpret_cast<const half_t*>(W.d_sc.dev_ptr);
++    const auto* W_pin = reinterpret_cast<const float*>(W.d_pin.dev_ptr);
++
++    // 2a. Decode & DFlash2 path (M <= 16, K <= 3072): 64-thread GEMV + optional FUSE_POST
++    if (M <= 16 && K <= 3072) {
++        const dim3 grid(static_cast<uint32_t>((N + 3) / 4), 1u);
++        const bool do_fuse = fuse_post && (sconv_w != nullptr) && (slot_ids != nullptr) &&
++                             (hist_visit != nullptr) && (cur_inout != nullptr);
++        if (do_fuse) {
++            detail::dispatch_q8g32_gemv_wo_mc<true>(
++                grid, stream, W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++                oproj_out, sconv_w, slot_ids, hist_visit, cur_inout, bsave_out, M, N, K);
++            return true;
++        } else {
++            detail::dispatch_q8g32_gemv_wo_mc<false>(
++                grid, stream, W_q8, W_sc, W_pin, X_q8, X_sc, X_pin,
++                oproj_out, nullptr, nullptr, nullptr, nullptr, nullptr, M, N, K);
++            return false;
++        }
++    }
++
++    // 2b. Prefill path (M > 16): Double-buffered 64x128x32 sdot4 GEMM -> oproj_out
++    const dim3 grid(static_cast<uint32_t>((N + 127) / 128),
++                    static_cast<uint32_t>((M + 63) / 64));
++    hipLaunchKernelGGL((k_rdna2_q8g32_gemm_64x128_sdot4_db<false, false>),
++        grid, dim3(256), 0, stream,
++        X_q8, W_q8, X_sc, W_sc, X_pin, W_pin, nullptr, oproj_out,
++        nullptr, nullptr, nullptr, nullptr, nullptr,
++        M, N, K, 0, 0, 0);
++    return false;
++}
++
++}  // namespace strata::inkling2::hip::rdna2
+diff --git a/engine/src/inkling2/hip/ink_hip_rdna2_sf4_moe_pipe.hip.h b/engine/src/inkling2/hip/ink_hip_rdna2_sf4_moe_pipe.hip.h
+new file mode 100644
+index 000000000..22962e251
+--- /dev/null
++++ b/engine/src/inkling2/hip/ink_hip_rdna2_sf4_moe_pipe.hip.h
+@@ -0,0 +1,467 @@
++// engine/src/inkling2/hip/ink_hip_rdna2_sf4_moe_pipe.hip.h
++// RDNA2 (gfx103x) Zero-Spill Double-Buffered Software-Pipelined BM64xBN128 Grouped SF4 MoE Kernels.
++// MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <hip/hip_runtime.h>
++
++#include "ink_hip_common.hip.h"
++#include "ink_hip_codecs.hip.h"
++
++namespace strata::inkling2::hip {
++
++// =================================================================================================
++// Zero-Spill Double-Buffered Software-Pipelined BM=64 x BN=128 x BK=64 SF4 MoE Grouped GEMM
++// Fits <= 32 KiB/CTA (31,296 B W13 / 31,040 B W2) -> 4 CTAs/WGP on RX 6900 XT (128 KiB LDS/WGP).
++// Uses #pragma unroll 1 on kk=0..3 to keep VGPR well below 192 with 0 scratch spill while
++// overlapping next-tile global memory fetches with the entire 64-K sdot4 compute step.
++// =================================================================================================
++
++struct alignas(16) Sf4MoEW13PipeLds {
++    alignas(16) int4    sXq4[2][4][65];   //  8,320 B
++    alignas(16) int4    sWq4[2][4][129];  // 16,512 B
++    alignas(16) float   sXd[2][4][65];    //  2,080 B
++    alignas(16) float   sWs[2][4][129];   //  4,128 B
++    alignas(16) int32_t sTok[64];         //    256 B
++};
++static_assert(sizeof(Sf4MoEW13PipeLds) == 31296, "Unexpected W13 double-buffered LDS byte size");
++static_assert(sizeof(Sf4MoEW13PipeLds) <= 32768, "W13 double-buffered LDS exceeds 32 KiB");
++
++struct alignas(16) Sf4MoEW2PipeLds {
++    alignas(16) int4  sXq4[2][4][65];     //  8,320 B
++    alignas(16) int4  sWq4[2][4][129];    // 16,512 B
++    alignas(16) float sXd[2][4][65];      //  2,080 B
++    alignas(16) float sWs[2][4][129];     //  4,128 B
++};
++static_assert(sizeof(Sf4MoEW2PipeLds) == 31040, "Unexpected W2 double-buffered LDS byte size");
++static_assert(sizeof(Sf4MoEW2PipeLds) <= 32768, "W2 double-buffered LDS exceeds 32 KiB");
++
++struct Sf4MoEPipePrefetch {
++    int4    px;
++    float   pd;
++    uint2   praw[2];
++    uint8_t psc[2];
++};
++
++template <int MR>
++__device__ __forceinline__ void rdna2_sf4_w13_kstep_nounroll(
++    float (&acc)[4][8],
++    const int4 (&sXq4)[4][65], const int4 (&sWq4)[4][129],
++    const float (&sXd)[4][65], const float (&sWs)[4][129],
++    int fx, int fy) {
++#pragma unroll 1
++    for (int kk = 0; kk < 4; ++kk) {
++        int4 xa[MR];
++        float xd[MR];
++#pragma unroll
++        for (int i = 0; i < MR; ++i) {
++            const int mr = fy + 16 * i;
++            xa[i] = sXq4[kk][mr];
++            xd[i] = sXd[kk][mr];
++        }
++#pragma unroll
++        for (int jp = 0; jp < 4; ++jp) {
++            const int col = fx + 16 * jp;
++            const int4 wg = sWq4[kk][col];
++            const int4 wu = sWq4[kk][col + 64];
++            const float wsg = sWs[kk][col];
++            const float wsu = sWs[kk][col + 64];
++#pragma unroll
++            for (int i = 0; i < MR; ++i) {
++                int ig = sdot4_i32(xa[i].x, wg.x, 0);
++                ig = sdot4_i32(xa[i].y, wg.y, ig);
++                ig = sdot4_i32(xa[i].z, wg.z, ig);
++                ig = sdot4_i32(xa[i].w, wg.w, ig);
++                int iu = sdot4_i32(xa[i].x, wu.x, 0);
++                iu = sdot4_i32(xa[i].y, wu.y, iu);
++                iu = sdot4_i32(xa[i].z, wu.z, iu);
++                iu = sdot4_i32(xa[i].w, wu.w, iu);
++                acc[i][2 * jp + 0] = fmaf(static_cast<float>(ig), xd[i] * wsg, acc[i][2 * jp + 0]);
++                acc[i][2 * jp + 1] = fmaf(static_cast<float>(iu), xd[i] * wsu, acc[i][2 * jp + 1]);
++            }
++        }
++    }
++}
++
++template <int MR>
++__device__ __forceinline__ void rdna2_sf4_w2_kstep_nounroll(
++    float (&acc)[4][8],
++    const int4 (&sXq4)[4][65], const int4 (&sWq4)[4][129],
++    const float (&sXd)[4][65], const float (&sWs)[4][129],
++    int fx, int fy) {
++#pragma unroll 1
++    for (int kk = 0; kk < 4; ++kk) {
++        int4 xa[MR];
++        float xd[MR];
++#pragma unroll
++        for (int i = 0; i < MR; ++i) {
++            const int mr = fy + 16 * i;
++            xa[i] = sXq4[kk][mr];
++            xd[i] = sXd[kk][mr];
++        }
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int nr = fx + 16 * j;
++            const int4 wv = sWq4[kk][nr];
++            const float ws = sWs[kk][nr];
++#pragma unroll
++            for (int i = 0; i < MR; ++i) {
++                int iv = sdot4_i32(xa[i].x, wv.x, 0);
++                iv = sdot4_i32(xa[i].y, wv.y, iv);
++                iv = sdot4_i32(xa[i].z, wv.z, iv);
++                iv = sdot4_i32(xa[i].w, wv.w, iv);
++                acc[i][j] = fmaf(static_cast<float>(iv), xd[i] * ws, acc[i][j]);
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ void sf4_w13_load_gmem(
++    Sf4MoEPipePrefetch& pf,
++    int k0,
++    int tid, int xr, int xb, int tm, int tok,
++    int D, int N, int n_blk, int nblk16,
++    const int8_t* __restrict__ X_q8,
++    const float* __restrict__ X_d16,
++    const uint8_t* __restrict__ sf4_p,
++    const uint8_t* __restrict__ sf4_s) {
++    const int kb16 = k0 >> 4;
++    if (xr < tm) {
++        pf.px = *reinterpret_cast<const int4*>(X_q8 + static_cast<size_t>(tok) * D + k0 + xb * 16);
++        pf.pd = X_d16[static_cast<size_t>(tok) * nblk16 + kb16 + xb];
++    } else {
++        pf.px = make_int4(0, 0, 0, 0);
++        pf.pd = 0.0f;
++    }
++    const size_t row_bytes = static_cast<size_t>(D >> 1);
++#pragma unroll
++    for (int iter = 0; iter < 2; ++iter) {
++        const int idx = iter * 256 + tid;
++        const int r = idx >> 2;
++        const int b4 = idx & 3;
++        const int gn = n_blk + r;
++        const int gb = kb16 + b4;
++        if (gn < N) {
++            pf.psc[iter]  = sf4_s[static_cast<size_t>(gn) * nblk16 + gb];
++            pf.praw[iter] = *reinterpret_cast<const uint2*>(sf4_p + static_cast<size_t>(gn) * row_bytes + gb * 8);
++        } else {
++            pf.psc[iter]  = 0u;
++            pf.praw[iter] = make_uint2(0u, 0u);
++        }
++    }
++}
++
++__device__ __forceinline__ void sf4_w13_store_lds(
++    Sf4MoEW13PipeLds& lds,
++    int buf,
++    const Sf4MoEPipePrefetch& pf,
++    int tid, int xr, int xb, int m_pad,
++    int N, int n_blk, float half_outer) {
++    if (xr < m_pad) {
++        lds.sXq4[buf][xb][xr] = pf.px;
++        lds.sXd[buf][xb][xr]  = pf.pd;
++    }
++#pragma unroll
++    for (int iter = 0; iter < 2; ++iter) {
++        const int idx = iter * 256 + tid;
++        const int r = idx >> 2;
++        const int b4 = idx & 3;
++        const int dst_col = (r >> 1) + ((r & 1) << 6);
++        const int gn = n_blk + r;
++        if (gn < N) {
++            int4 p4;
++            sf4_u32_to_i8x8_fast(pf.praw[iter].x, p4.x, p4.y);
++            sf4_u32_to_i8x8_fast(pf.praw[iter].y, p4.z, p4.w);
++            lds.sWq4[buf][b4][dst_col] = p4;
++            lds.sWs[buf][b4][dst_col]  = ue4m3_pos_f32_fast(pf.psc[iter]) * half_outer;
++        } else {
++            lds.sWq4[buf][b4][dst_col] = make_int4(0, 0, 0, 0);
++            lds.sWs[buf][b4][dst_col]  = 0.0f;
++        }
++    }
++}
++
++// Grid: ((2 * inter + 127) / 128, max_tiles), Block: 256
++__global__ void __launch_bounds__(256) k_moe_grouped_w13_situ_q8_rdna2_sf4_i8_pipe(
++    const GpuExpertDesc* __restrict__ exps,
++    const int32_t* __restrict__ exp_off,
++    const int32_t* __restrict__ bucket_tok,
++    const uint32_t* __restrict__ tile_meta,
++    const int8_t* __restrict__ X_q8,
++    const float* __restrict__ X_d16,
++    int8_t* __restrict__ act_q8_out,
++    float* __restrict__ act_d16_out,
++    int D, int inter, float beta, float lb) {
++    const uint32_t n_tiles = tile_meta[0];
++    const uint32_t tile_idx = blockIdx.y;
++    if (tile_idx >= n_tiles || D <= 0) return;
++
++    const uint32_t packed = tile_meta[1 + tile_idx];
++    const int eid = static_cast<int>(packed >> 20);
++    const int t0  = static_cast<int>(packed & 0xFFFFFu);
++    const int beg = exp_off[eid];
++    const int m_e = exp_off[eid + 1] - beg;
++    const int tm  = (m_e - t0 < 64) ? (m_e - t0) : 64;
++    if (tm <= 0) return;
++
++    const GpuExpertDesc desc = exps[eid];
++    if (!desc.body) return;
++
++    constexpr int BN = 128, BK = 64;
++    __shared__ Sf4MoEW13PipeLds lds;
++
++    const int tid = static_cast<int>(threadIdx.x);
++    if (tid < 64) {
++        lds.sTok[tid] = (tid < tm) ? bucket_tok[beg + t0 + tid] : 0;
++    }
++    sync_lds();
++
++    const int fx = tid & 15;
++    const int fy = tid >> 4;
++    const int xr = tid >> 2;
++    const int xb = tid & 3;
++    const int tok = (xr < tm) ? lds.sTok[xr] : 0;
++    const int m_pad = (tm + 15) & ~15;
++    const int N = 2 * inter;
++    const int n_blk = static_cast<int>(blockIdx.x) * BN;
++    const int nblk16 = D >> 4;
++    const float half_outer = 0.5f * (reinterpret_cast<const float*>(desc.body)[0] /
++                                     reinterpret_cast<const float*>(desc.body)[1]);
++    const uint8_t* sf4_p = desc.body + 16;
++    const uint8_t* sf4_s = sf4_p + static_cast<size_t>(N) * (D >> 1);
++
++    float acc[4][8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i)
++#pragma unroll
++        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
++
++    Sf4MoEPipePrefetch pf;
++    sf4_w13_load_gmem(pf, 0, tid, xr, xb, tm, tok, D, N, n_blk, nblk16, X_q8, X_d16, sf4_p, sf4_s);
++    sf4_w13_store_lds(lds, 0, pf, tid, xr, xb, m_pad, N, n_blk, half_outer);
++    sync_lds();
++
++    int buf = 0;
++#pragma unroll 1
++    for (int k0 = 0; k0 < D; k0 += BK) {
++        if (k0 + BK < D) {
++            sf4_w13_load_gmem(pf, k0 + BK, tid, xr, xb, tm, tok, D, N, n_blk, nblk16, X_q8, X_d16, sf4_p, sf4_s);
++        }
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++        if (tm <= 16) {
++            if (fy < tm) rdna2_sf4_w13_kstep_nounroll<1>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else if (tm <= 32) {
++            rdna2_sf4_w13_kstep_nounroll<2>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else if (tm <= 48) {
++            rdna2_sf4_w13_kstep_nounroll<3>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else {
++            rdna2_sf4_w13_kstep_nounroll<4>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        }
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++        if (k0 + BK < D) {
++            const int next_buf = buf ^ 1;
++            sf4_w13_store_lds(lds, next_buf, pf, tid, xr, xb, m_pad, N, n_blk, half_outer);
++            sync_lds();
++            buf = next_buf;
++        }
++    }
++
++    const int nblk16_inter = inter >> 4;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        if (16 * i >= tm) break;
++        const int lm = fy + 16 * i;
++        const bool row_ok = (lm < tm);
++        const size_t row_out = static_cast<size_t>(beg + t0 + lm);
++#pragma unroll
++        for (int jp = 0; jp < 4; ++jp) {
++            const int gj_base = (n_blk >> 1) + 16 * jp;
++            const int gj = gj_base + fx;
++            const float v = (row_ok && gj < inter)
++                ? situ_f32(acc[i][2 * jp + 0], acc[i][2 * jp + 1], beta, lb)
++                : 0.0f;
++            float am = fabsf(v);
++            am = fmaxf(am, __shfl_xor(am, 1, 32));
++            am = fmaxf(am, __shfl_xor(am, 2, 32));
++            am = fmaxf(am, __shfl_xor(am, 4, 32));
++            am = fmaxf(am, __shfl_xor(am, 8, 32));
++            if (row_ok && gj < inter) {
++                const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
++                act_q8_out[row_out * inter + gj] = static_cast<int8_t>(clamp_i8(v * inv));
++                if (fx == 0) {
++                    act_d16_out[row_out * nblk16_inter + (gj_base >> 4)] = am * (1.0f / 127.0f);
++                }
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ void sf4_w2_load_gmem(
++    Sf4MoEPipePrefetch& pf,
++    int k0,
++    int tid, int xr, int xb, int tm, int beg_t0,
++    int D, int inter, int n_blk, int nblk16,
++    const int8_t* __restrict__ act_q8,
++    const float* __restrict__ act_d16,
++    const uint8_t* __restrict__ sf4_p,
++    const uint8_t* __restrict__ sf4_s) {
++    const int kb16 = k0 >> 4;
++    if (xr < tm) {
++        const size_t row_i = static_cast<size_t>(beg_t0 + xr);
++        pf.px = *reinterpret_cast<const int4*>(act_q8 + row_i * inter + k0 + xb * 16);
++        pf.pd = act_d16[row_i * nblk16 + kb16 + xb];
++    } else {
++        pf.px = make_int4(0, 0, 0, 0);
++        pf.pd = 0.0f;
++    }
++    const size_t row_bytes = static_cast<size_t>(inter >> 1);
++#pragma unroll
++    for (int iter = 0; iter < 2; ++iter) {
++        const int idx = iter * 256 + tid;
++        const int r = idx >> 2;
++        const int b4 = idx & 3;
++        const int gn = n_blk + r;
++        const int gb = kb16 + b4;
++        if (gn < D) {
++            pf.psc[iter]  = sf4_s[static_cast<size_t>(gn) * nblk16 + gb];
++            pf.praw[iter] = *reinterpret_cast<const uint2*>(sf4_p + static_cast<size_t>(gn) * row_bytes + gb * 8);
++        } else {
++            pf.psc[iter]  = 0u;
++            pf.praw[iter] = make_uint2(0u, 0u);
++        }
++    }
++}
++
++__device__ __forceinline__ void sf4_w2_store_lds(
++    Sf4MoEW2PipeLds& lds,
++    int buf,
++    const Sf4MoEPipePrefetch& pf,
++    int tid, int xr, int xb, int m_pad,
++    int D, int n_blk, float half_outer) {
++    if (xr < m_pad) {
++        lds.sXq4[buf][xb][xr] = pf.px;
++        lds.sXd[buf][xb][xr]  = pf.pd;
++    }
++#pragma unroll
++    for (int iter = 0; iter < 2; ++iter) {
++        const int idx = iter * 256 + tid;
++        const int r = idx >> 2;
++        const int b4 = idx & 3;
++        const int gn = n_blk + r;
++        if (gn < D) {
++            int4 p4;
++            sf4_u32_to_i8x8_fast(pf.praw[iter].x, p4.x, p4.y);
++            sf4_u32_to_i8x8_fast(pf.praw[iter].y, p4.z, p4.w);
++            lds.sWq4[buf][b4][r] = p4;
++            lds.sWs[buf][b4][r]  = ue4m3_pos_f32_fast(pf.psc[iter]) * half_outer;
++        } else {
++            lds.sWq4[buf][b4][r] = make_int4(0, 0, 0, 0);
++            lds.sWs[buf][b4][r]  = 0.0f;
++        }
++    }
++}
++
++// Grid: ((D + 127) / 128, max_tiles), Block: 256
++__global__ void __launch_bounds__(256) k_moe_grouped_w2_rdna2_sf4_i8_pipe(
++    const GpuExpertDesc* __restrict__ exps,
++    const int32_t* __restrict__ exp_off,
++    const uint32_t* __restrict__ tile_meta,
++    const int8_t* __restrict__ act_q8,
++    const float* __restrict__ act_d16,
++    float* __restrict__ bucket_y,
++    int D, int inter) {
++    const uint32_t n_tiles = tile_meta[0];
++    const uint32_t tile_idx = blockIdx.y;
++    if (tile_idx >= n_tiles || inter <= 0) return;
++
++    const uint32_t packed = tile_meta[1 + tile_idx];
++    const int eid = static_cast<int>(packed >> 20);
++    const int t0  = static_cast<int>(packed & 0xFFFFFu);
++    const int beg = exp_off[eid];
++    const int m_e = exp_off[eid + 1] - beg;
++    const int tm  = (m_e - t0 < 64) ? (m_e - t0) : 64;
++    if (tm <= 0) return;
++
++    const GpuExpertDesc desc = exps[eid];
++    if (!desc.body) return;
++
++    constexpr int BN = 128, BK = 64;
++    __shared__ Sf4MoEW2PipeLds lds;
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int fx = tid & 15;
++    const int fy = tid >> 4;
++    const int xr = tid >> 2;
++    const int xb = tid & 3;
++    const int beg_t0 = beg + t0;
++    const int m_pad = (tm + 15) & ~15;
++    const int n_blk = static_cast<int>(blockIdx.x) * BN;
++    const int nblk16 = inter >> 4;
++    const float half_outer = 0.5f * (reinterpret_cast<const float*>(desc.body)[2] /
++                                     reinterpret_cast<const float*>(desc.body)[3]);
++    const uint8_t* sf4_p = desc.body + desc.dn_offset;
++    const uint8_t* sf4_s = sf4_p + static_cast<size_t>(D) * (inter >> 1);
++
++    float acc[4][8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i)
++#pragma unroll
++        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
++
++    Sf4MoEPipePrefetch pf;
++    sf4_w2_load_gmem(pf, 0, tid, xr, xb, tm, beg_t0, D, inter, n_blk, nblk16, act_q8, act_d16, sf4_p, sf4_s);
++    sf4_w2_store_lds(lds, 0, pf, tid, xr, xb, m_pad, D, n_blk, half_outer);
++    sync_lds();
++
++    int buf = 0;
++#pragma unroll 1
++    for (int k0 = 0; k0 < inter; k0 += BK) {
++        if (k0 + BK < inter) {
++            sf4_w2_load_gmem(pf, k0 + BK, tid, xr, xb, tm, beg_t0, D, inter, n_blk, nblk16, act_q8, act_d16, sf4_p, sf4_s);
++        }
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++        if (tm <= 16) {
++            if (fy < tm) rdna2_sf4_w2_kstep_nounroll<1>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else if (tm <= 32) {
++            rdna2_sf4_w2_kstep_nounroll<2>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else if (tm <= 48) {
++            rdna2_sf4_w2_kstep_nounroll<3>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        } else {
++            rdna2_sf4_w2_kstep_nounroll<4>(acc, lds.sXq4[buf], lds.sWq4[buf], lds.sXd[buf], lds.sWs[buf], fx, fy);
++        }
++#if defined(__HIP_DEVICE_COMPILE__)
++        __builtin_amdgcn_sched_barrier(0);
++#endif
++        if (k0 + BK < inter) {
++            const int next_buf = buf ^ 1;
++            sf4_w2_store_lds(lds, next_buf, pf, tid, xr, xb, m_pad, D, n_blk, half_outer);
++            sync_lds();
++            buf = next_buf;
++        }
++    }
++
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        if (16 * i >= tm) break;
++        const int lm = fy + 16 * i;
++        if (lm >= tm) continue;
++        float* row_out = bucket_y + static_cast<size_t>(beg_t0 + lm) * D + n_blk;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int nr = fx + 16 * j;
++            if (n_blk + nr < D) {
++                row_out[nr] = acc[i][j];
++            }
++        }
++    }
++}
++
++}  // namespace strata::inkling2::hip
+diff --git a/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h b/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
+index 2dab54141..efa6672d6 100644
+--- a/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
++++ b/engine/src/inkling2/hip/ink_hip_rdna2_trunk_attn.hip.h
+@@ -202,8 +202,8 @@ __global__ void __launch_bounds__(256) k_rdna2_q8row_gemm_128x128_sdot4(
+     const int ty = tid >> 4;
+     const int tx = tid & 15;
+ 
+-    __shared__ int32_t As[2][BK4][STRIDE_A];
+-    __shared__ int32_t Bs[2][BK4][STRIDE_B];
++    __shared__ alignas(16) int32_t As[2][BK4][STRIDE_A];
++    __shared__ alignas(16) int32_t Bs[2][BK4][STRIDE_B];
+ 
+     int32_t acc[8][8];
+ #pragma unroll
+@@ -665,10 +665,10 @@ __global__ void __launch_bounds__(256) k_rdna2_quant_act_q8_g32_pin(
+     const size_t row_out = static_cast<size_t>(in_id) * M + m;
+     const int col = (b << 5) + lane;
+     float v = src[col];
+-    if (col == pin_col) {
++    if (pin_col >= 0 && pin_col < K && col == pin_col) {
+         X_pin[row_out] = v;
+         v = 0.0f;
+-    } else if (pin_col < 0 && b == 0 && lane == 0) {
++    } else if ((pin_col < 0 || pin_col >= K) && b == 0 && lane == 0) {
+         X_pin[row_out] = 0.0f;
+     }
+     const float am = wave32_max(fabsf(v));
+@@ -699,8 +699,8 @@ __global__ void __launch_bounds__(256) k_rdna2_q8g32_gemm_64x64_sdot4(
+     int q_dim, int r_dim, int kv_dim) {
+     constexpr int BM = 64, BN = 64, BK = 32, BK4 = 8;
+     constexpr int STRIDE = 68;  // bank-conflict padded
+-    __shared__ int32_t sA[BK4][STRIDE];
+-    __shared__ int32_t sB[BK4][STRIDE];
++    __shared__ alignas(16) int32_t sA[BK4][STRIDE];
++    __shared__ alignas(16) int32_t sB[BK4][STRIDE];
+     __shared__ float sAs[BM];
+     __shared__ float sBs[BN];
+ 
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index 5920046bc..5ebf266ce 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -14552,7 +14552,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1066,
++     "line": 1068,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14585,7 +14585,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1081,
++     "line": 1083,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14882,31 +14882,31 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9714,
++     "line": 9741,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9916,
++     "line": 9943,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10946,
++     "line": 10974,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13244,
++     "line": 13280,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13684,
++     "line": 13720,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -14939,13 +14939,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3998,
++     "line": 4009,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3998,
++     "line": 4009,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15123,13 +15123,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 986,
++     "line": 988,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 986,
++     "line": 988,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15204,7 +15204,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1087,
++     "line": 1089,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15237,25 +15237,25 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4204,
++     "line": 4215,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4204,
++     "line": 4215,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8841,
++     "line": 8868,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8841,
++     "line": 8868,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -15590,49 +15590,49 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4205,
++     "line": 4216,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4205,
++     "line": 4216,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5864,
++     "line": 5875,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5864,
++     "line": 5875,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12614,
++     "line": 12650,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12614,
++     "line": 12650,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 14394,
++     "line": 14430,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 14394,
++     "line": 14430,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21344,7 +21344,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15975,
++     "line": 16011,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21485,7 +21485,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1000,
++     "line": 1002,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21718,37 +21718,37 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3931,
++     "line": 3942,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3931,
++     "line": 3942,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5140,
++     "line": 5151,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5140,
++     "line": 5151,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5534,
++     "line": 5545,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5534,
++     "line": 5545,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21821,7 +21821,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2035,
++     "line": 2037,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21928,19 +21928,19 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3893,
++     "line": 3904,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5450,
++     "line": 5461,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5754,
++     "line": 5765,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -21973,7 +21973,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16011,
++     "line": 16050,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22006,7 +22006,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8968,
++     "line": 8995,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22072,7 +22072,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3793,
++     "line": 3804,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22124,13 +22124,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4206,
++     "line": 4217,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4206,
++     "line": 4217,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22163,7 +22163,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3790,
++     "line": 3797,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22301,7 +22301,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16012,
++     "line": 16051,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22646,7 +22646,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1053,
++     "line": 1055,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22755,13 +22755,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1980,
++     "line": 1982,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1980,
++     "line": 1982,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -22900,7 +22900,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1054,
++     "line": 1056,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -23357,7 +23357,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2668,
++     "line": 2675,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -23993,7 +23993,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 841,
++     "line": 843,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24026,7 +24026,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15911,
++     "line": 15947,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24496,7 +24496,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2131,
++     "line": 2138,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24565,25 +24565,25 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1991,
++     "line": 1993,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1991,
++     "line": 1993,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2439,
++     "line": 2446,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2439,
++     "line": 2446,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24902,7 +24902,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7218,
++     "line": 7229,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -24935,7 +24935,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7214,
++     "line": 7225,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25001,7 +25001,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 7222,
++     "line": 7233,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25034,7 +25034,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 895,
++     "line": 897,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+@@ -25075,13 +25075,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 891,
++     "line": 893,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 927,
++     "line": 929,
+      "backend": "hip",
+      "fn": "env_set"
+     },
+@@ -25155,7 +25155,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5115,
++     "line": 5126,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25221,7 +25221,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5078,
++     "line": 5089,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25254,7 +25254,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5082,
++     "line": 5093,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25287,7 +25287,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5123,
++     "line": 5134,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25320,7 +25320,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5175,
++     "line": 5186,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25353,7 +25353,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5119,
++     "line": 5130,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25386,7 +25386,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 5171,
++     "line": 5182,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25643,7 +25643,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 3833,
++     "line": 3844,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25676,13 +25676,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15713,
++     "line": 15749,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15719,
++     "line": 15755,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -25748,7 +25748,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 9917,
++     "line": 9944,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -25847,7 +25847,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 8848,
++     "line": 8875,
+      "backend": "hip",
+      "fn": "parse_env_int"
+     }
+@@ -25880,7 +25880,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 2860,
++     "line": 2867,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26012,7 +26012,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 4203,
++     "line": 4214,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26210,7 +26210,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1544,
++     "line": 1546,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26375,7 +26375,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 12649,
++     "line": 12685,
+      "backend": "hip",
+      "fn": "parse_env_int"
+     }
+@@ -26441,7 +26441,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10947,
++     "line": 10975,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26507,13 +26507,13 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 10948,
++     "line": 10976,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 13685,
++     "line": 13721,
+      "backend": "hip",
+      "fn": "parse_env_truthy"
+     }
+@@ -26579,7 +26579,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1074,
++     "line": 1076,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26607,7 +26607,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15996,
++     "line": 16032,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26627,6 +26627,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_RDNA2_Q8G32_FAST",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 16039,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "RDNA2 Q8_g32 fast path (t2a_q8g32 / t2c_q8g32): LDS-cached fused QKVRG/WO GEMV (M<=16) and double-buffered 64x128x32 sdot4 prefill GEMM (=1 default, =0 rolls back to legacy 64x64 GEMM).",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_RDNA2_SF4_I8",
+    "backends": [
+@@ -26635,7 +26663,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 16002,
++     "line": 16038,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26655,6 +26683,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_INK_RDNA2_SF4_PIPE",
++   "backends": [
++    "hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
++     "line": 16040,
++     "backend": "hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "on",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "rollback",
++   "owner": "inkling2/hip",
++   "note": "RDNA2 grouped SF4 MoE prefill double-buffered software-pipelined BM64xBN128 W13/W2 kernels (=1 default on tier>=1, =0 rolls back to single-buffered kernels).",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_INK_RDNA2_TIER",
+    "backends": [
+@@ -26663,7 +26719,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 851,
++     "line": 853,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26679,7 +26735,7 @@
+    "doc_mentions": [],
+    "status": "research",
+    "owner": "inkling2/hip",
+-   "note": "RDNA2 16 GiB Pareto tier selector: off (default), t1_lossless (20/24 lossless), t2a_hifi (24/24 L20..22 SF4 + L23 MX8 sdot4), t2c_sf4 (24/24 all SF4).",
++   "note": "RDNA2 16 GiB Pareto tier selector: off (default), t1_lossless (20/24 lossless), t2a_hifi (24/24 L20..22 SF4 + L23 MX8 sdot4), t2c_sf4 (24/24 all SF4); also supports t2a_q8g32 and t2c_q8g32 (Q8_g32 trunk variants).",
+    "retire_after": "",
+    "retired_in": ""
+   },
+@@ -26727,7 +26783,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15976,
++     "line": 16012,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26768,13 +26824,13 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1080,
++     "line": 1082,
+      "backend": "hip",
+      "fn": "getenv"
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1080,
++     "line": 1082,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -26807,7 +26863,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15979,
++     "line": 16015,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -28740,7 +28796,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 15703,
++     "line": 15739,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29017,7 +29073,7 @@
+     },
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1021,
++     "line": 1023,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29110,7 +29166,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 701,
++     "line": 703,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29444,7 +29500,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1222,
++     "line": 1224,
+      "backend": "hip",
+      "fn": "getenv"
+     }
+@@ -29477,7 +29533,7 @@
+    "reads": [
+     {
+      "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+-     "line": 1220,
++     "line": 1222,
+      "backend": "hip",
+      "fn": "getenv"
+     }
