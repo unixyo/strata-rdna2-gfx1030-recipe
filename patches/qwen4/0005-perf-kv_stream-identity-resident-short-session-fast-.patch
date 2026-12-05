@@ -1,0 +1,1055 @@
+From 170e63064c4131d1c22f39762bae826ef8f00321 Mon Sep 17 00:00:00 2001
+From: unixyo <247697626+unixyo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:05:42 +0900
+Subject: [PATCH 5/7] perf(kv_stream): identity-resident short-session fast
+ path, overflow guard, and cross-variant OOM eviction
+
+---
+ engine/include/strata/core/layer.hpp         |  15 ++
+ engine/include/strata/core/verify.hpp        |  29 ++--
+ engine/include/strata/kernels/kv_stream.hpp  |   4 +
+ engine/include/strata/kernels/qsa_select.hpp |   9 ++
+ engine/metal/src/engine/stubs.cpp            |   2 +
+ engine/src/core/conversation_snapshot.cpp    |   3 +
+ engine/src/core/layer.cpp                    |  34 ++++-
+ engine/src/core/session.cpp                  |   1 +
+ engine/src/core/verify.cpp                   | 133 +++++++++++++-----
+ engine/src/kernels/cuda/kv_stream.cu         |  42 +++++-
+ engine/src/kernels/cuda/qsa_select.cu        |  24 +++-
+ engine/src/kernels/kv_stream_parity.cpp      | 139 +++++++++++++++++--
+ engine/src/prefill/prefill.cpp               |  10 +-
+ engine/src/program/generate.cpp              |  24 ++--
+ 14 files changed, 390 insertions(+), 79 deletions(-)
+
+diff --git a/engine/include/strata/core/layer.hpp b/engine/include/strata/core/layer.hpp
+index 5934971b0..77b8ff25f 100644
+--- a/engine/include/strata/core/layer.hpp
++++ b/engine/include/strata/core/layer.hpp
+@@ -238,6 +238,11 @@ struct QsaState {
+     /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
+     int kv_mode = 0;
+     int64_t n_slots = 0;
++    /// STRATA_KV_SHORT_FAST: a streamed state that is still identity-resident (qsa_kv_short_keep).  Host bookkeeping
++    /// of device contents, like the pools a const state still lets every writer change; `kv_short_cells` is the
++    /// n_slots * page_size cells it covers.
++    mutable bool kv_short = false;
++    int64_t kv_short_cells = 0;
+     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
+     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
+     int32_t kv_elastic = -1;
+@@ -338,6 +343,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
+ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
+                     int64_t cap, void* stream);
++/// STRATA_KV_SHORT_FAST (default on, 0: off): a streamed state starts IDENTITY-RESIDENT - block b in slot b for the first
++/// n_slots blocks (kv_stream_identity) - when it is created or zeroed for a new sequence.  While every cell a window or a
++/// prompt chunk writes or reads lies in those blocks, every block it can name is in its slot with the current bytes (the
++/// writers write a resident block's slot and the host copy alike), so the prompt path appends to and attends over the
++/// decode pool without staging and the verify window needs no resolve.
++bool qsa_kv_short_fast();
++/// True while `st` is identity-resident and cells [0, end) lie in its identity blocks.  An `end` past them (a draft row
++/// counts) leaves for good: the map is a legal CLOCK state, so the resolve takes over with nothing stale.  Only a new
++/// sequence (qsa_state_zero) comes back; a rewind or a restored conversation image does not.
++bool qsa_kv_short_keep(const QsaState& st, int64_t end);
+ /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
+ /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
+ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index aecdb99ef..4c9733061 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -128,10 +128,10 @@ public:
+     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
+     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
+     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+-    /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
+-    /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
+-    /// keep the capture on first use (true, nothing done).
+-    bool prepare(int T, bool& no_vram, std::string& err);
++    /// --lookup-max-t: capture now, instead of on first use, the graph run(T, ..., pos0) will launch (its variant
++    /// depends on the window's rows).  false with `no_vram` set: the graph found no VRAM - nothing else changed, and a
++    /// smaller window can run instead.  A layer split's stages keep the capture on first use (true, nothing done).
++    bool prepare(int T, int64_t pos0, bool& no_vram, std::string& err);
+     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
+     bool copy_logits(int t, float* host) const;
+     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+@@ -552,7 +552,8 @@ private:
+         static std::atomic<uint64_t> n{0};
+         return n;
+     }
+-    /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
++    /// Free one window graph: another variant's first (an outgrown short one before the rest), else the largest size
++    /// of this variant other than `keep_t` (and the prelaunched one); `evicted`: there was one.
+     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
+     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
+@@ -692,13 +693,21 @@ private:
+     cudaStream_t df_side_[2] = {};
+     cudaEvent_t df_fork_ = nullptr;
+     cudaEvent_t df_join_[2] = {};
+-    // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
+-    // scores; see run()); without it only [0] is ever captured
++    // [gvar_][T], the window's graph variant (set_variant): bit 0 is the long-context QSA select (sel_long_,
++    // STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode scores; see run()), bit 1 an identity-resident K/V
++    // (kVarShortKv: no resolve), bit 2 the register top-k of a short context (kVarShortTopk); a variant nothing asks
++    // for is never captured
+     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
+-    cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
+-    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
++    static constexpr int kVarShortKv = 2, kVarShortTopk = 4, kGraphVariants = 8;
++    cudaGraphExec_t exec_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
++    cudaGraphExec_t exec_nr_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
++    bool launched_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+     int sel_long_ = 0;
++    int gvar_ = 0;
++    /// Sets gvar_ and sel_long_ for a solo window of rows [pos0, pos0 + T) on this stage (STRATA_SELECT_LONG,
++    /// STRATA_KV_SHORT_FAST, STRATA_SELECT_SHORT); with `retire`, a state the window takes past its identity cells
++    /// leaves them here.
++    void set_variant(int64_t pos0, int T, bool retire = true);
+     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
+     // mixer's projections, joined before the recurrence / the attention
+     cudaStream_t side_ = nullptr;
+diff --git a/engine/include/strata/kernels/kv_stream.hpp b/engine/include/strata/kernels/kv_stream.hpp
+index a689675d1..5a12a3036 100644
+--- a/engine/include/strata/kernels/kv_stream.hpp
++++ b/engine/include/strata/kernels/kv_stream.hpp
+@@ -82,6 +82,10 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
+ /// Every block evicted: page table all -1, slots free, counters zero.
+ void kv_stream_reset(const KvStreamMap& m, void* stream);
+ 
++/// The identity start (STRATA_KV_SHORT_FAST, layer.hpp): block b in slot b for b < n_slots, the rest -1, every slot
++/// unreferenced and unstamped, counters zero - a legal CLOCK state the resolve can take over at any time.
++void kv_stream_identity(const KvStreamMap& m, void* stream);
++
+ /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
+ /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
+ /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
+diff --git a/engine/include/strata/kernels/qsa_select.hpp b/engine/include/strata/kernels/qsa_select.hpp
+index 8647bf34d..0c360b24f 100644
+--- a/engine/include/strata/kernels/qsa_select.hpp
++++ b/engine/include/strata/kernels/qsa_select.hpp
+@@ -83,6 +83,15 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
+                                                    ///< chosen by this, not by the capacity max_blocks (a long
+                                                    ///< --max-context otherwise sends every short prompt to the slow one).
+                                                    ///< CUDA uses the bound only on sm_75; HIP keeps its existing policy.
++
++/// The most blocks (n_bid + 1) a query may have for the decode register top-k (1,024 threads x 33 blocks: contexts up
++/// to ~135K cells), which a decode call takes whenever the capacity max_blocks is within it.
++inline constexpr int64_t kTopkRegBlocks = 1024 * 33;
++/// qsa_block_topk for a decode call whose every query has at most kTopkRegBlocks blocks (the caller's guarantee; a
++/// captured graph keeps it per window) while max_blocks, the score rows' stride, may be larger: the dispatch then goes as
++/// for a capacity of kTopkRegBlocks - the register kernel where qsa_block_topk would take the wide one.  The same ids.
++void qsa_block_topk_short(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                          const QsaShapes& s, int32_t* ids, void* stream);
+                                                    ///< Omit it for captured graphs whose context can grow after capture.
+ /// The same ids on a thread-block cluster of 8 CTAs per query (sm_90+, CUDA; S19). qsa_block_topk takes it for calls
+ /// of up to 16 queries unless STRATA_QSA_CLUSTER=0. False (nothing launched) where it cannot run: HIP, a card or a
+diff --git a/engine/metal/src/engine/stubs.cpp b/engine/metal/src/engine/stubs.cpp
+index 3112814d9..046a5ee9e 100644
+--- a/engine/metal/src/engine/stubs.cpp
++++ b/engine/metal/src/engine/stubs.cpp
+@@ -238,6 +238,7 @@ namespace strata::kernels { void kv_ring_table(int32_t * p0, int64_t p1, int64_t
+ namespace strata::kernels { void kv_stage_from_host(const QsaAttnPools & p0, const KvHostPools & p1, int p2, int64_t p3, const QsaShapes & p4, void * p5) { strata::metal_engine::missing("strata::kernels::kv_stage_from_host"); } }
+ namespace strata::kernels { KvStreamCounters kv_stream_counters(const KvStreamMap & p0) { strata::metal_engine::missing("strata::kernels::kv_stream_counters"); return {}; } }
+ namespace strata::kernels { void kv_stream_reset(const KvStreamMap & p0, void * p1) { strata::metal_engine::missing("strata::kernels::kv_stream_reset"); } }
++namespace strata::kernels { void kv_stream_identity(const KvStreamMap & p0, void * p1) { strata::metal_engine::missing("strata::kernels::kv_stream_identity"); } }
+ namespace strata::kernels { void kv_stream_resolve(const KvStreamMap & p0, const QsaAttnPools & p1, const KvHostPools & p2, int p3, const int32_t * p4, const int32_t * p5, int64_t p6, int64_t p7, const QsaShapes & p8, void * p9) { strata::metal_engine::missing("strata::kernels::kv_stream_resolve"); } }
+ namespace strata::kernels { void logits_nonfinite_rows(const float * p0, int p1, int p2, uint32_t * p3, void * p4) { strata::metal_engine::missing("strata::kernels::logits_nonfinite_rows"); } }
+ namespace strata::kernels { void map_ids(int32_t * p0, const int32_t * p1, int p2, void * p3) { strata::metal_engine::missing("strata::kernels::map_ids"); } }
+@@ -296,6 +297,7 @@ namespace strata::kernels { void qsa_attend_step(const float * p0, const uint16_
+ namespace strata::kernels { void qsa_block_scores(const float * p0, const float * p1, const float * p2, const int32_t * p3, int64_t p4, int64_t p5, const QsaShapes & p6, float * p7, void * p8, int64_t p9) { strata::metal_engine::missing("strata::kernels::qsa_block_scores"); } }
+ namespace strata::kernels { bool qsa_block_scores_tc(const float * p0, const float * p1, const float * p2, const int32_t * p3, int64_t p4, int64_t p5, const QsaShapes & p6, float * p7, void * p8, int64_t p9) { strata::metal_engine::missing("strata::kernels::qsa_block_scores_tc"); return {}; } }
+ namespace strata::kernels { void qsa_block_topk(const float * p0, const int32_t * p1, int64_t p2, int64_t p3, int64_t p4, const QsaShapes & p5, int32_t * p6, void * p7, int64_t p8) { strata::metal_engine::missing("strata::kernels::qsa_block_topk"); } }
++namespace strata::kernels { void qsa_block_topk_short(const float * p0, const int32_t * p1, int64_t p2, int64_t p3, int64_t p4, const QsaShapes & p5, int32_t * p6, void * p7) { strata::metal_engine::missing("strata::kernels::qsa_block_topk_short"); } }
+ namespace strata::kernels { void qsa_decode_attn_batch(const float * p0, const QsaAttnPools & p1, const int32_t * p2, const int32_t * p3, int64_t p4, const QsaShapes & p5, float * p6, float * p7, int64_t p8, void * p9) { strata::metal_engine::missing("strata::kernels::qsa_decode_attn_batch"); } }
+ namespace strata::kernels { void qsa_decode_attn_step(const float * p0, const QsaAttnPools & p1, const int32_t * p2, const int32_t * p3, int64_t p4, const QsaShapes & p5, float * p6, float * p7, void * p8) { strata::metal_engine::missing("strata::kernels::qsa_decode_attn_step"); } }
+ namespace strata::kernels { void qsa_gate_apply_f32(const float * p0, const float * p1, const QsaShapes & p2, float * p3, void * p4) { strata::metal_engine::missing("strata::kernels::qsa_gate_apply_f32"); } }
+diff --git a/engine/src/core/conversation_snapshot.cpp b/engine/src/core/conversation_snapshot.cpp
+index 090623a3c..16fdad6f9 100644
+--- a/engine/src/core/conversation_snapshot.cpp
++++ b/engine/src/core/conversation_snapshot.cpp
+@@ -560,6 +560,8 @@ namespace {
+ // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
+ // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
+ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
++    // the slots are empty now, so a restored conversation never runs identity-resident (STRATA_KV_SHORT_FAST)
++    st.kv_short = false;
+     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+     if (st.kv_mode == 2 && upto > 0) {
+         auto shapes = strata::kernels::qsa_real_shapes();
+@@ -617,6 +619,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
+         !put(mt.slot_ref, mf.slot_ref, per_slot) ||
+         !put(mt.ctl, mf.ctl, 4 * sizeof(int32_t)))   // the epoch, the clock hand, the last call's misses and overflow
+         return false;
++    to.kv_short = false;   // a copied conversation keeps the resolve path, as a restored one does
+     copied = true;
+     return true;
+ }
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index 7e446c2d5..b99760c13 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -786,6 +786,27 @@ int64_t qsa_kv_resident_min() {
+ }
+ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+ 
++bool qsa_kv_short_fast() {
++    static const bool on = [] { const char* e = std::getenv("STRATA_KV_SHORT_FAST"); return e == nullptr || e[0] != '0'; }();
++    return on;
++}
++
++bool qsa_kv_short_keep(const QsaState& st, int64_t end) {
++    if (!st.kv_short) return false;
++    if (end <= st.kv_short_cells) return true;
++    st.kv_short = false;
++    return false;
++}
++
++namespace {
++// a streamed state's map for a new sequence: the identity start (STRATA_KV_SHORT_FAST) or nothing resident
++void kv_stream_start(const QsaState& st, void* stream) {
++    st.kv_short = qsa_kv_short_fast() && st.kv_short_cells > 0;
++    if (st.kv_short) strata::kernels::kv_stream_identity(st.map, stream);
++    else strata::kernels::kv_stream_reset(st.map, stream);
++}
++}  // namespace
++
+ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+     const QsaShapes s = qsa_shapes(g);
+     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+@@ -823,6 +844,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+     st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+     st.kv_mode = p.mode;
+     st.n_slots = p.slots;
++    st.kv_short = false;
++    st.kv_short_cells = p.mode == 1 ? p.slots * s.page_size : 0;
+     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
+     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+     st.kv_elastic = -1;
+@@ -974,13 +997,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
+     }
+     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
+-    // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
++    // not page at all wants; a streamed state starts with nothing resident (or identity-resident: kv_stream_start),
++    // a ring at `block % n_slots`.
+     if (p.mode == 0) {
+         std::vector<int32_t> tab((size_t) pages);
+         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
+         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+     } else if (p.mode == 1) {
+-        strata::kernels::kv_stream_reset(st.map, nullptr);
++        kv_stream_start(st, nullptr);
+     } else {
+         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+     }
+@@ -1012,8 +1036,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+     }
+     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
+     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
+-    // carries the unwritten cells past the end, which nothing reads.
+-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
++    // carries the unwritten cells past the end, which nothing reads.  Identity-resident (STRATA_KV_SHORT_FAST), the
++    // slots zeroed above are the blocks' pages from the first write on.
++    if (st.kv_mode == 1) kv_stream_start(st, stream);
+     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+@@ -1194,6 +1219,7 @@ if (!images_fused) {
+ // `layer.hpp`.  That is a silent failure, not a fault: the copy succeeds, the counts are wrong, and the
+ // token that comes out is plausible.
+ {        qsa_step_fill(st.host_step, pos, s);        for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) (pos_base + pos);
++        (void) qsa_kv_short_keep(st, pos + 1);   // this token's resolve below may then evict (STRATA_KV_SHORT_FAST)
+         int32_t* m_step = nullptr;
+         int32_t* m_pos = nullptr;
+         if (g_publish_kernel && cudaHostGetDevicePointer((void**) &m_step, st.host_step, 0) == cudaSuccess &&
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index eb91c380d..62a761ebe 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -194,6 +194,7 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
+         QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+         qsa_step_fill(q.host_step, pos, sh);
+         for (int64_t h = 0; h < g.n_head; ++h) q.host_pos[h] = (int32_t) (pos_base + pos);
++        (void) qsa_kv_short_keep(q, pos + 1);   // the replayed layer's resolve may then evict (STRATA_KV_SHORT_FAST)
+     }
+ }
+ 
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index fda3a50b8..28ecb1c8e 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -221,6 +221,29 @@ inline int64_t select_long_at() {
+     }();
+     return at;
+ }
++// STRATA_SELECT_SHORT (opt-in, 1; every backend): a solo window whose rows have at most kTopkRegBlocks blocks takes the
++// register top-k (qsa_block_topk_short) where the capacity max_blocks_ of a long --max-context would send even a short
++// conversation to the wide kernel; its own graph variant (Verifier::kVarShortTopk), the same ids.  Off by default:
++// on gfx1030 block_topk_reg_kernel<33> spills 76 B and decoded 58.76 tok/s against the wide radix's 62.83.
++inline bool select_short_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_SELECT_SHORT");
++        return v != nullptr && v[0] == '1';
++    }();
++    return on;
++}
++// STRATA_KV_SHORT_FAST: the session's streamed QSA states all stay identity-resident for cells [0, end) (every state is
++// asked: with `retire`, one past its identity cells leaves for good, qsa_kv_short_keep); false when none of them streams
++bool kv_short_window(const SessionState& ss, int64_t end, bool retire = true) {
++    bool any = false, all = true;
++    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
++        const QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
++        if (st.kv_mode != 1) continue;
++        any = true;
++        all = (retire ? qsa_kv_short_keep(st, end) : st.kv_short && end <= st.kv_short_cells) && all;
++    }
++    return any && all;
++}
+ // 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
+ inline bool g_qfuse_hc() {
+ #if defined(STRATA_USE_HIP)
+@@ -2318,8 +2341,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     }
+                     qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
+                                      s, scores_ + (size_t) tb * max_blocks_, ns);
+-                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+-                                   sel_ + (size_t) tb * cap_, ns);
++                    if (gvar_ & kVarShortTopk)   // STRATA_SELECT_SHORT: every row within kTopkRegBlocks (set_variant)
++                        qsa_block_topk_short(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
++                                             cap_, s, sel_ + (size_t) tb * cap_, ns);
++                    else
++                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
++                                       sel_ + (size_t) tb * cap_, ns);
+                 };
+                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
+                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
+@@ -2618,8 +2645,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     return false;
+                 }
+                 stamp(l, 11, grp);
+-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
++                // KV streaming: the n selections' blocks resident (device-side, inside the graph); an identity-resident
++                // window (STRATA_KV_SHORT_FAST, set_variant) has every block it can name in its slot already
++                if (!(gvar_ & kVarShortKv))
++                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
+                 stamp(l, 12, grp);
+                 if (qbr) join(0);   // the query, for attention
+                 const QsaAttnPools pools = qsa_attn_pools(st);
+@@ -3317,12 +3346,14 @@ void Verifier::refresh_ar() {
+ 
+ bool Verifier::capture(int T, std::string& err) {
+     const auto cap_t0 = std::chrono::steady_clock::now();
+-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
++    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[gvar_][T] : exec_[gvar_][T];
+     if (exec_t != nullptr) return true;
+     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
+         size_t free_b = 0, total_b = 0;
+         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+-            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free_b >> 20);
++            std::fprintf(stderr, "strata verify: capturing the %d-token window%s%s (%zu MiB of VRAM free)\n", T,
++                         (gvar_ & kVarShortKv) ? ", identity-resident K/V" : "",
++                         (gvar_ & kVarShortTopk) ? ", short-context top-k" : "", free_b >> 20);
+         else
+             (void) cudaGetLastError();
+     }
+@@ -3624,10 +3655,22 @@ bool Verifier::capture_commit(std::string& err) {
+     return made;
+ }
+ 
++void Verifier::set_variant(int64_t pos0, int T, bool retire) {
++    const int64_t end = pos0 + T;   // one past the window's last row: a draft row counts
++    sel_long_ = select_long_on() && end >= select_long_at() ? 1 : 0;
++    gvar_ = sel_long_;
++    if (ss_ != nullptr && kv_short_window(*ss_, end, retire)) gvar_ |= kVarShortKv;
++    // the window's largest n_bid + 1 is end / idx_block + 1 (qsa_step_fill)
++    if (!sel_long_ && select_short_on() && max_blocks_ > strata::kernels::kTopkRegBlocks &&
++        end / shapes_of(*g_).idx_block + 1 <= strata::kernels::kTopkRegBlocks)
++        gvar_ |= kVarShortTopk;
++}
++
+ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+     using namespace strata::kernels;
+     const ModelGeometry& g = *g_;
+     const QsaShapes s = shapes_of(g);
++    (void) kv_short_window(*ss_, pos0 + T);   // a pipelined window decides no variant: its rows still retire the identity cells
+     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+     for (int t = 0; t < T; ++t) {
+@@ -3774,8 +3817,8 @@ bool Verifier::chain_overlap() const {
+ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+     const OnDevice on_device(device_);
+     prelaunched_ = 0;
+-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
++    set_variant(pos0, T);   // the variant the previous stage captured
++    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[gvar_][T] : exec_[gvar_][T];   // #871: the variant the previous stage refreshed
+     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
+     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+@@ -3898,14 +3941,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     prelaunched_ = 0;
+     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
+     if (!pre) refresh_ar();
+-    // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
+-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
++    // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage); the short
++    // K/V and top-k variants (set_variant)
++    set_variant(pos0, T);
+     if (!capture(T, err) || !capture_commit(err)) return false;
+     const bool chain = chain_overlap();
+     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
+         const OnDevice on_next(next_->device_);
+         next_->refresh_ar();                     // #871: the variant its prelaunch and its run() will both use
+-        next_->sel_long_ = sel_long_;
++        next_->set_variant(pos0, T);
+         if (!next_->capture(T, err) || !next_->capture_commit(err)) return false;
+     }
+     VDBG("captured; staging\n");
+@@ -3928,7 +3972,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+ #endif
+     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
+     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
+-    bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
++    bool& graph_launched = ar_off_ ? launched_nr_[gvar_][T] : launched_[gvar_][T];
+     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
+         if (do_ple) {
+             const Clock::time_point tp = Clock::now();
+@@ -4000,7 +4044,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                 return false;
+             }
+         }
+-        launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
++        launch_o.emplace(ar_off_ ? exec_nr_[gvar_][T] : exec_[gvar_][T], cs_, device_, threaded_launch,
+                          [this] { (void) release_gpu_waits(5000); });
+         const cudaError_t le = launch_o->status();
+         if (probe_this) {
+@@ -4019,7 +4063,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+                 return false;
+             }
+         }
+-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
++        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[gvar_][T] : exec_[gvar_][T], cs_);
+ #endif
+         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+         graph_launched = true;
+@@ -4775,7 +4819,8 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
+     row_base_ = hbase;
+     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
+     std::string rerr;
+-    sel_long_ = 0;   // batch rows: the one-CTA select
++    sel_long_ = 0;   // batch rows: the one-CTA select, every streamed slot resolved
++    gvar_ = 0;
+     const bool ok = record_window(S, cs_, rerr);
+     batch_rec_ = false;
+     row_base_ = 0;
+@@ -5174,7 +5219,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+         err = "verify: synchronizing before dropping the window graphs failed";
+         return false;
+     }
+-    for (int s = 0; s < 2; ++s)
++    for (int s = 0; s < kGraphVariants; ++s)
+         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
+             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
+                 if (*e != nullptr) {
+@@ -5190,19 +5235,40 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+     evicted = false;
+     if (no_window_eviction_ || keep_t < 1) return true;
+-    bool have[strata::kernels::kWindowMaxT + 1] = {};
+-    const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
+-    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
+-    if (victim == 0) return true;
++    constexpr int top = strata::kernels::kVerifyLongT;   // exec_'s every solo size, past kWindowMaxT in an 8-row build
++    const int cur_nr = ar_off_ ? 1 : 0;
++    cudaGraphExec_t* e = nullptr;
++    bool* launched = nullptr;
++    // first another variant's graph, which this window never launches: a short K/V or top-k one the context has grown
++    // past (it comes back only with a new sequence), then any other, then this variant's other residency (#871)
++    for (int pass = 0; pass < 3 && e == nullptr; ++pass)
++        for (int v = 0; v < kGraphVariants && e == nullptr; ++v) {
++            if (pass == 2 ? v != gvar_ : v == gvar_ || (pass == 0) != ((v & ~gvar_ & (kVarShortKv | kVarShortTopk)) != 0))
++                continue;
++            for (int t = top; t >= 1 && e == nullptr; --t)
++                for (int nr = 0; nr < 2 && e == nullptr; ++nr) {
++                    if (pass == 2 && (nr == cur_nr || t == prelaunched_)) continue;
++                    if ((nr ? exec_nr_[v][t] : exec_[v][t]) != nullptr) {
++                        e = nr ? &exec_nr_[v][t] : &exec_[v][t];
++                        launched = nr ? &launched_nr_[v][t] : &launched_[v][t];
++                    }
++                }
++        }
++    if (e == nullptr) {
++        bool have[top + 1] = {};
++        for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[gvar_][t] : exec_[gvar_][t]) != nullptr;
++        const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
++        if (victim == 0) return true;
++        e = ar_off_ ? &exec_nr_[gvar_][victim] : &exec_[gvar_][victim];
++        launched = ar_off_ ? &launched_nr_[gvar_][victim] : &launched_[gvar_][victim];
++    }
+     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+         err = "verify: synchronizing before window graph eviction failed";
+         return false;
+     }
+-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+-    cudaGraphExecDestroy(e);
+-    e = nullptr;
+-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
++    cudaGraphExecDestroy(*e);
++    *e = nullptr;
++    *launched = false;   // the next graph of that size is a cold first launch again
+     evicted = true;
+     return true;
+ }
+@@ -5337,8 +5403,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
+         }
+     }
+     if (freed_sizes > 0)
+-        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed the graphs of %d other window "
+-                             "sizes (they are captured again when used; a larger --vram-reserve-mib or "
++        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed %d graphs of other window "
++                             "sizes or variants (they are captured again when used; a larger --vram-reserve-mib or "
+                              "--vram-reserve-later-mib keeps them)\n", keep_t, freed_sizes);
+     if (ie != cudaSuccess) {
+         capture_oom_ = ie == cudaErrorMemoryAllocation;
+@@ -5351,10 +5417,11 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
+     return true;
+ }
+ 
+-bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
++bool Verifier::prepare(int T, int64_t pos0, bool& no_vram, std::string& err) {
+     no_vram = false;
+ #if defined(STRATA_GPU_METAL)
+     (void) T;
++    (void) pos0;
+     (void) err;
+     return true;
+ #else
+@@ -5362,7 +5429,8 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
+     if (next_ != nullptr || lb_ > 0) return true;
+     const OnDevice on_device(device_);
+     refresh_ar();
+-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
++    set_variant(pos0, T, false);   // the variant run() takes there; a smaller T after no_vram may still keep the identity cells
++    if ((ar_off_ ? exec_nr_[gvar_][T] : exec_[gvar_][T]) != nullptr) return true;
+     capture_oom_ = false;
+     if (capture(T, err)) return true;
+     no_vram = capture_oom_;
+@@ -5405,6 +5473,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
+     for (int t = 0; t < S; ++t) {
+         h_tok_[t] = tokens[t];
+         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
++        (void) kv_short_window(*slots_[(size_t) rows[t]], pos[t] + 1);   // the batch graph's resolve may then evict
+         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
+         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
+@@ -5998,12 +6067,14 @@ bool Verifier::capture_all(std::string& err) {
+     } no_evict(no_window_eviction_);
+     // STRATA_SELECT_LONG: both select variants (see select_long_at): pl_launch takes the one its window's context
+     // needs, and nothing can be captured once pipelined windows are in flight.  Without it only [0]
++    // (the short K/V and top-k variants are not among them: a pipelined window resolves, and its stage_inputs retires
++    // a state's identity cells all the same)
+     for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
+-        sel_long_ = sl;
++        sel_long_ = gvar_ = sl;
+         for (int T = 1; T <= max_t_; ++T)
+             if (!capture(T, err)) return false;
+     }
+-    sel_long_ = 0;
++    sel_long_ = gvar_ = 0;
+     if (!capture_commit(err)) return false;
+     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
+         (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
+diff --git a/engine/src/kernels/cuda/kv_stream.cu b/engine/src/kernels/cuda/kv_stream.cu
+index 727e80770..650b81684 100644
+--- a/engine/src/kernels/cuda/kv_stream.cu
++++ b/engine/src/kernels/cuda/kv_stream.cu
+@@ -93,7 +93,9 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
+     const int epoch = m.ctl[0] + 1;
+     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+     __syncthreads();
+-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
++    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).  Rows are
++    //    not separated by a barrier, so the only table write here is that CAS and the table is read volatile: a claim
++    //    past n_slots stays -2 until step 4.
+     int lookups = 0;
+     for (int q = 0; q < n_q; ++q) {
+         const int width = steps[q * kStepCount + kStepWidth];
+@@ -102,12 +104,13 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
+             const int b = qi[i] / page_size;
+             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+             ++lookups;
+-            const int sl = m.page_table[b];
++            const int sl = ((volatile const int32_t*) m.page_table)[b];
+             if (sl >= 0) {
+                 m.slot_stamp[sl] = epoch;
+                 m.slot_ref[sl] = 1;
+             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
++                const int k = atomicAdd(&s_nmiss, 1);
++                if (k < m.n_slots) m.miss_block[k] = b;   // miss_block holds n_slots
+             }
+         }
+     }
+@@ -115,7 +118,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
+     __syncthreads();
+     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
+     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
+-    const int need = s_nmiss, n = (int) m.n_slots;
++    const int n = (int) m.n_slots, claimed = s_nmiss, need = claimed < n ? claimed : n;
+     int hand = m.ctl[1], got = 0;
+     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+         const int j = (int) (((long long) hand + threadIdx.x) % n);
+@@ -152,11 +155,24 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
+         m.slot_ref[sl] = 1;
+         m.page_table[b] = sl;
+     }
++    // 4. overflow: every claim past n_slots is still -2 (step 3 left none of its own); give it back
++    if (claimed > n) {
++        __syncthreads();
++        for (int q = 0; q < n_q; ++q) {
++            const int width = steps[q * kStepCount + kStepWidth];
++            const int32_t* qi = ids + (long long) q * cap;
++            for (int i = threadIdx.x; i < width; i += RT) {
++                const int b = qi[i] / page_size;
++                if (i > 0 && qi[i - 1] / page_size == b) continue;
++                atomicCAS(&m.page_table[b], -2, -1);
++            }
++        }
++    }
+     if (threadIdx.x == 0) {
+         m.ctl[0] = epoch;
+         m.ctl[1] = hand;
+         m.ctl[2] = placed;
+-        if (placed < need) m.ctl[3] += 1;
++        if (placed < claimed) m.ctl[3] += 1;
+         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+         c[0] += (unsigned long long) placed;
+         c[1] += (unsigned long long) s_lookups;
+@@ -242,6 +258,17 @@ __global__ void reset_kernel(KvStreamMap m) {
+     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+ }
+ 
++__global__ void identity_kernel(KvStreamMap m) {
++    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
++    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = i < m.n_slots ? (int32_t) i : -1;
++    for (long long i = i0; i < m.n_slots; i += st) {
++        m.slot_block[i] = i < m.n_blocks ? (int32_t) i : -1;
++        m.slot_stamp[i] = -1;
++        m.slot_ref[i] = 0;
++    }
++    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
++}
++
+ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
+     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
+          i += (long long) gridDim.x * blockDim.x)
+@@ -265,6 +292,11 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
+     check("reset");
+ }
+ 
++void kv_stream_identity(const KvStreamMap& m, void* stream) {
++    identity_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
++    check("identity");
++}
++
+ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream) {
+diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
+index d7490153e..90ec16be0 100644
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -701,6 +701,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
+ // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
+ constexpr int TK_T = 1024;
+ constexpr int TK_PER = 33;
++static_assert(kTopkRegBlocks == (int64_t) TK_T * TK_PER, "qsa_select.hpp's kTopkRegBlocks is the register kernel's reach");
+ #if defined(__HIPCC__)
+ // AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
+ // up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. NVIDIA's 64 registers per
+@@ -3013,8 +3014,11 @@ bool topk_sample_on() {
+ }
+ #endif
+ 
+-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+-                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
++namespace {
++// qsa_block_topk's dispatch; `cap_blocks` (<= max_blocks) is the most blocks a query of the call can have when the
++// caller knows a smaller one than the capacity (qsa_block_topk_short), max_blocks stays the score rows' stride
++void block_topk_dispatch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int64_t cap_blocks) {
+     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
+     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
+     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+@@ -3031,7 +3035,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
+ #endif
+ #if !defined(__HIPCC__)
+     // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
+-    if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
++    if (!old && active_blocks <= 0 && cap_blocks >= 16384 && s.idx_block == R &&
+         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
+         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
+         const cudaError_t e = cudaGetLastError();
+@@ -3055,7 +3059,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
+     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
+                          (any_card || topk_active_turing_device());
+ #endif
+-    const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
++    const int64_t reach = counted && active_blocks < cap_blocks ? active_blocks : cap_blocks;
+     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
+ #if defined(__HIPCC__)
+     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
+@@ -3104,6 +3108,18 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
+ }
++}  // namespace
++
++void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
++    block_topk_dispatch(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, max_blocks);
++}
++
++void qsa_block_topk_short(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                          const QsaShapes& s, int32_t* ids, void* stream) {
++    block_topk_dispatch(scores, steps, nq, max_blocks, cap, s, ids, stream, -1,
++                        max_blocks < kTopkRegBlocks ? max_blocks : kTopkRegBlocks);
++}
+ 
+ #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+ // STRATA_SCORES_DX: 0 off, 1 on for any CUDA card; unset: on for compute capability 6.x (block_scores_dx_kernel).
+diff --git a/engine/src/kernels/kv_stream_parity.cpp b/engine/src/kernels/kv_stream_parity.cpp
+index 6373c398a..a2ffbe5b0 100644
+--- a/engine/src/kernels/kv_stream_parity.cpp
++++ b/engine/src/kernels/kv_stream_parity.cpp
+@@ -7,9 +7,16 @@
+ //   1. the attention outputs are BITWISE equal (the streamed readers see exactly the resident values);
+ //   2. the residency map is consistent after every call (slot_block and page_table invert each other);
+ //   3. no call overflowed, and the hit/miss counters add up;
+-//   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool.
++//   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
++//   5. one call naming more distinct blocks than there are slots (overlapping rows name the same blocks) places
++//      n_slots of them, gives the rest back to -1, counts one overflow, writes nothing past miss_block's n_slots, and
++//      every placed slot holds its block's host bytes.
+ // INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
+ // copy written through kv_hybrid_k_half / kv_hybrid_v_half.
++// Each format runs twice: from kv_stream_reset, and from kv_stream_identity as STRATA_KV_SHORT_FAST does - no resolve
++// while a batch's last position is inside the n_slots * page_size identity cells (batches forced at one before, at and
++// one past that edge), the resolve from the first batch past it on, for good: also after the sequence is rewound to
++// below the edge and written again.
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/kv_q8.hpp"
+ #include "strata/kernels/kv_stream.hpp"
+@@ -114,8 +121,11 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
+     return ids;
+ }
+ 
+-bool run(int fmt) {
+-    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
++bool run(int fmt, bool id_start) {
++    const char* name = fmt == k::kKvHybrid ? (id_start ? "k8v4 identity start" : "k8v4")
++                     : fmt == k::kKvQ4 ? (id_start ? "q4_0 identity start" : "q4_0")
++                     : fmt == k::kKvInt8 ? (id_start ? "int8 identity start" : "int8")
++                     : (id_start ? "fp16 identity start" : "fp16");
+     k::QsaShapes s = k::qsa_real_shapes();
+     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
+     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+@@ -139,7 +149,11 @@ bool run(int fmt) {
+     m.miss_block = dalloc<int32_t>(n_slots); m.miss_slot = dalloc<int32_t>(n_slots);
+     m.ctl = dalloc<int32_t>(k::kKvCtlInts);
+     m.n_blocks = n_blocks; m.n_slots = n_slots;
+-    k::kv_stream_reset(m, nullptr);
++    if (id_start) k::kv_stream_identity(m, nullptr);
++    else k::kv_stream_reset(m, nullptr);
++    const int64_t lim = n_slots * s.page_size;   // the identity cells
++    bool short_kv = id_start, rewound = false;
++    int resolves = 0, short_batches = 0;
+ 
+     float* kc = dalloc<float>(H * D);
+     float* vc = dalloc<float>(H * D);
+@@ -156,6 +170,10 @@ bool run(int fmt) {
+ 
+     int batches = 0, bad = 0;
+     for (int64_t pos = 0; pos < N; ++pos) {
++        if (id_start && !rewound && pos == lim + 40) {   // a rewind to below the edge: the cells are written again
++            rewound = true;
++            pos = lim - 60;
++        }
+         for (auto& x : hk) x = nd(rng) * ((pos % 17 == 0) ? 30.f : 1.f);
+         for (auto& x : hv) x = nd(rng);
+         const int32_t st[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
+@@ -164,7 +182,9 @@ bool run(int fmt) {
+         ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
+         append(ref, ident, step, kc, vc, s, fmt, nullptr);
+         append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
+-        if (pos % 131 != 130 && pos != N - 1) continue;
++        const bool edge = id_start && !rewound && pos + 1 >= lim - 1 && pos + 1 <= lim + 1;
++        if (pos % 131 != 130 && pos != N - 1 && !edge) continue;
++        if (short_kv && pos + 1 > lim) short_kv = false;   // the batch's last row (a draft row) leaves for good
+         // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
+         const int n_q = 1 + (int) (rng() % NQ);
+         std::vector<int32_t> hids((size_t) NQ * cap, 0), hst(NQ * 4, 0);
+@@ -182,7 +202,11 @@ bool run(int fmt) {
+         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
+         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
+         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
+-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
++        if (short_kv) ++short_batches;
++        else {
++            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
++            ++resolves;
++        }
+         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
+         ck(cudaDeviceSynchronize(), "batch");
+         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
+@@ -206,10 +230,11 @@ bool run(int fmt) {
+         ++batches;
+     }
+     const k::KvStreamCounters c = k::kv_stream_counters(m);
+-    std::printf("  %s: %d batches, %llu block lookups, %llu misses (%.1f%% hit), overflow %d, %d failures\n",
+-                name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
++    std::printf("  %s: %d batches (%d without a resolve), %llu block lookups, %llu misses (%.1f%% hit), overflow %d, "
++                "%d failures\n", name, batches, short_batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
+                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
+-    if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
++    if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) resolves || c.misses == 0 || c.misses >= c.lookups) ++bad;
++    if (id_start && (short_batches == 0 || !rewound || short_kv)) ++bad;   // the identity phase ran, ended, and stayed ended
+ 
+     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
+     {
+@@ -235,12 +260,104 @@ bool run(int fmt) {
+     }
+     return bad == 0;
+ }
++
++bool overflow_case() {
++    const k::QsaShapes s = k::qsa_real_shapes();
++    const int64_t ps = s.page_size, n_slots = 1024, extra = 3, U = n_slots + extra, n_blocks = U + 64;
++    const int64_t W = 256, NQ = 8, guard = 16;   // W blocks per row; rows start W/2 apart, the last ends at U
++    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
++    if (cap < W * ps) { std::fprintf(stderr, "  overflow: cap %lld < %lld cells\n", (long long) cap, (long long) (W * ps)); return false; }
++    const int32_t sentinel = 0x5a5a5a5a;
++    Pools slots, host;
++    slots.alloc(n_slots, s, k::kKvF16, false);
++    host.alloc(n_blocks, s, k::kKvF16, true);
++    const size_t blk = (size_t) s.n_head_kv * ps * s.head_dim * 2;   // one block's bytes in each fp16 pool
++    std::mt19937 rng(99);
++    std::vector<uint8_t> hk(n_blocks * blk), hv(n_blocks * blk);
++    for (auto& x : hk) x = (uint8_t) rng();
++    for (auto& x : hv) x = (uint8_t) rng();
++    ck(cudaMemcpy(host.p.k_pool, hk.data(), hk.size(), cudaMemcpyDefault), "host k");
++    ck(cudaMemcpy(host.p.v_pool, hv.data(), hv.size(), cudaMemcpyDefault), "host v");
++
++    k::KvStreamMap m;
++    m.page_table = dalloc<int32_t>(n_blocks);
++    m.slot_block = dalloc<int32_t>(n_slots); m.slot_stamp = dalloc<int32_t>(n_slots); m.slot_ref = dalloc<int32_t>(n_slots);
++    m.miss_block = dalloc<int32_t>(n_slots + guard); m.miss_slot = dalloc<int32_t>(n_slots + guard);
++    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
++    m.n_blocks = n_blocks; m.n_slots = n_slots;
++    const std::vector<int32_t> fence(guard, sentinel);
++    ck(cudaMemcpy(m.miss_block + n_slots, fence.data(), guard * 4, cudaMemcpyHostToDevice), "fence");
++    ck(cudaMemcpy(m.miss_slot + n_slots, fence.data(), guard * 4, cudaMemcpyHostToDevice), "fence");
++    k::kv_stream_reset(m, nullptr);
++
++    std::vector<int32_t> hids((size_t) NQ * cap, 0), hst(NQ * k::kStepCount, 0);
++    for (int64_t t = 0; t < NQ; ++t) {
++        const int64_t b0 = t == NQ - 1 ? U - W : t * (W / 2), width = W * ps, n_kv = (b0 + W) * ps;
++        for (int64_t i = 0; i < width; ++i) hids[(size_t) (t * cap + i)] = (int32_t) (b0 * ps + i);
++        hst[t * 4 + 0] = (int32_t) (n_kv - 1); hst[t * 4 + 1] = (int32_t) n_kv; hst[t * 4 + 2] = (int32_t) (n_kv / 4);
++        hst[t * 4 + 3] = (int32_t) width;
++    }
++    int32_t* ids = dalloc<int32_t>(NQ * cap);
++    int32_t* steps = dalloc<int32_t>(NQ * k::kStepCount);
++    ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
++    ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
++    k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, k::kKvF16, ids, steps, NQ, cap, s, nullptr);
++    ck(cudaDeviceSynchronize(), "overflow resolve");
++
++    int bad = 0;
++    const k::KvStreamCounters c = k::kv_stream_counters(m);
++    if (c.overflow_count != 1 || c.misses != (uint64_t) n_slots || c.calls != 1 || c.lookups != (uint64_t) (NQ * W)) {
++        std::fprintf(stderr, "  overflow: counters overflow %u misses %llu calls %llu lookups %llu\n", c.overflow_count,
++                     (unsigned long long) c.misses, (unsigned long long) c.calls, (unsigned long long) c.lookups);
++        ++bad;
++    }
++    std::vector<int32_t> pt(n_blocks), sb(n_slots), tail(2 * guard);
++    ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
++    ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
++    ck(cudaMemcpy(tail.data(), m.miss_block + n_slots, guard * 4, cudaMemcpyDeviceToHost), "tail");
++    ck(cudaMemcpy(tail.data() + guard, m.miss_slot + n_slots, guard * 4, cudaMemcpyDeviceToHost), "tail");
++    for (int32_t x : tail)
++        if (x != sentinel) { std::fprintf(stderr, "  overflow: written past miss_block / miss_slot\n"); ++bad; break; }
++    int64_t resident = 0, given_back = 0;
++    for (int64_t bk = 0; bk < n_blocks; ++bk) {
++        if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && (bk >= U || sb[pt[bk]] != bk))) {
++            std::fprintf(stderr, "  overflow: map broken at block %lld (table %d)\n", (long long) bk, pt[bk]);
++            ++bad;
++            break;
++        }
++        resident += pt[bk] >= 0;
++        given_back += bk < U && pt[bk] == -1;
++    }
++    if (resident != n_slots || given_back != extra) {
++        std::fprintf(stderr, "  overflow: %lld resident, %lld given back\n", (long long) resident, (long long) given_back);
++        ++bad;
++    }
++    std::vector<uint8_t> sk(n_slots * blk), sv(n_slots * blk);
++    ck(cudaMemcpy(sk.data(), slots.p.k_pool, sk.size(), cudaMemcpyDeviceToHost), "slots k");
++    ck(cudaMemcpy(sv.data(), slots.p.v_pool, sv.size(), cudaMemcpyDeviceToHost), "slots v");
++    for (int64_t sl = 0; sl < n_slots; ++sl) {
++        const int64_t bk = sb[sl];
++        if (bk < 0 || bk >= U || pt[bk] != sl || std::memcmp(&sk[sl * blk], &hk[bk * blk], blk) != 0 ||
++            std::memcmp(&sv[sl * blk], &hv[bk * blk], blk) != 0) {
++            std::fprintf(stderr, "  overflow: slot %lld (block %lld) does not hold its block\n", (long long) sl, (long long) bk);
++            ++bad;
++            break;
++        }
++    }
++    std::printf("  overflow: %lld distinct blocks for %lld slots: overflow %u, %lld resident, %lld given back, %d failures\n",
++                (long long) U, (long long) n_slots, c.overflow_count, (long long) resident, (long long) given_back, bad);
++    return bad == 0;
++}
+ }  // namespace
+ 
+ int main() {
+     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
+-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
+-    if (!a || !b || !c || !d) ++g_fail;
++    for (const bool id_start : {false, true}) {
++        const bool a = run(k::kKvInt8, id_start), b = run(k::kKvF16, id_start), c = run(k::kKvQ4, id_start),
++                   d = run(k::kKvHybrid, id_start);
++        if (!a || !b || !c || !d) ++g_fail;
++    }
++    if (!overflow_case()) ++g_fail;
+     std::printf(g_fail ? "FAIL\n" : "PASS\n");
+     return g_fail ? 1 : 0;
+ }
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 00656fb48..42ffa317c 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -4614,7 +4614,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+             for (int64_t l = layer; l < LE; ++l) {
+                 if (!core::is_qsa_layer(g, l)) continue;
+                 const core::QsaState& state = ss.qsa_states[ordinal];
+-                if (state.kv_mode != 1) { ++ordinal; continue; }
++                if (state.kv_mode != 1 || core::qsa_kv_short_keep(state, p0 + T)) { ++ordinal; continue; }   // (not staged)
+                 // Reuse one KV pool only after its last attention reader completes. The next layer's
+                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
+                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
+@@ -5268,8 +5268,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
+                     }
+                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
+-                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+-                    const bool staged = st.kv_mode == 1;
++                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
++                    // Identity-resident (STRATA_KV_SHORT_FAST) up to p0 + T: no staging - the chunk goes to the host
++                    // copy and its slots, and the attention reads the decode pool, which holds every cell it can name
++                    const bool staged = st.kv_mode == 1 && !core::qsa_kv_short_keep(st, p0 + T);
+                     if (staged) {
+                         pt.mark(kPfKvStage, cs);
+                         if (kv_pending == qsa_index) {
+@@ -9401,7 +9403,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                             rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, cs);
+                             rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
+                         }
+-                        const bool staged = st.kv_mode == 1;
++                        const bool staged = st.kv_mode == 1 && !core::qsa_kv_short_keep(st, p0 + T);   // (run_impl's)
+                         if (staged) {
+                             pt.mark(kPfKvStage, cs);
+                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 2f8d84c0c..b1286750f 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16548,7 +16548,7 @@ int main(int argc, char** argv) {
+                 for (int t = 1; t <= o.spec && wok; ++t) {
+                     if (!((lookup_size_mask(o) >> t) & 1u)) continue;
+                     bool no_vram = false;
+-                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
++                    if (!ver.prepare(t, 0, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
+                     const Clock::time_point t0 = Clock::now();
+                     drive.d.layers = 0;
+                     drive.d.experts = 0;
+@@ -16698,10 +16698,10 @@ int main(int argc, char** argv) {
+         // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
+         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
+         // -1: a capture failed for another reason (err says why).
+-        auto graph_fits = [&](int t) -> int {
++        auto graph_fits = [&](int t, int64_t pos0) -> int {
+             while (t > 1) {
+                 bool no_vram = false;
+-                if (ver.prepare(t, no_vram, err)) return t;
++                if (ver.prepare(t, pos0, no_vram, err)) return t;
+                 if (!no_vram) return -1;
+                 policy.disable(t);
+                 std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
+@@ -20615,7 +20615,7 @@ int main(int argc, char** argv) {
+                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
+                     // one whose graph finds no VRAM is dropped as in decode
+                     if (o.lookup_max_t > 0) {
+-                        T = graph_fits(policy.fit(T));
++                        T = graph_fits(policy.fit(T), q);
+                         if (T < 0) { e = err; return false; }
+                     }
+                     for (int t = 0; t < T; ++t) {
+@@ -22918,7 +22918,7 @@ int main(int argc, char** argv) {
+                                 }
+                             }
+                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
+-                                const int t = graph_fits(T);
++                                const int t = graph_fits(T, p);
+                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                 T = t;
+                             }
+@@ -22930,7 +22930,7 @@ int main(int argc, char** argv) {
+                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
+                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
+                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
+-                                    const int t = graph_fits(T);
++                                    const int t = graph_fits(T, p);
+                                     if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                     T = t;
+                                 }
+@@ -22942,7 +22942,7 @@ int main(int argc, char** argv) {
+                     sfx.propose(S_look - 1, sbuf.data());
+                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
+                     if (o.lookup_max_t > 0) {
+-                        const int t = graph_fits(T);
++                        const int t = graph_fits(T, p);
+                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                         T = t;
+                     }
+@@ -22964,7 +22964,7 @@ int main(int argc, char** argv) {
+                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
+                     }
+                     if (chain_n > 0 && o.lookup_max_t > 0) {
+-                        const int t = graph_fits(T + chain_n);
++                        const int t = graph_fits(T + chain_n, p);
+                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                         chain_n = std::max(0, t - T);
+                     }
+@@ -24098,9 +24098,13 @@ int main(int argc, char** argv) {
+                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                     miss += c.misses; look += c.lookups; over = over || c.overflow;
+                 }
++                const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
++                const double block_bytes = (double) strata::kernels::kv_block_bytes(strata::core::qsa_shapes(g),
++                                                                                    strata::core::qsa_kv_format(q0));
+                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
+-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
++                                     "from RAM%s%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
++                             (unsigned long long) look, (double) miss * block_bytes / 1048576.0,
++                             q0.kv_short ? ", identity-resident (STRATA_KV_SHORT_FAST)" : "",
+                              over ? " - OVERFLOW (too few resident cells)" : "");
+             }
+             if (sfx_windows > 0)
+-- 
+2.55.0
+

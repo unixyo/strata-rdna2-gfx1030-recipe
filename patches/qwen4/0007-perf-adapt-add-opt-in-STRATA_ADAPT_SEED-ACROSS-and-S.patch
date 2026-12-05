@@ -1,0 +1,1466 @@
+From cc0fa3709dcbd9cdb86afcea03b8ea7a316da274 Mon Sep 17 00:00:00 2001
+From: unixyo <247697626+unixyo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 02:09:36 +0900
+Subject: [PATCH 7/7] perf(adapt): add opt-in STRATA_ADAPT_SEED, ACROSS, and
+ SATBOOST
+
+Ports basalt-style prompt routing seeding, cross-layer unified ranking (uniform-blob gated with per-layer 1-slot floor), and 4x saturation swap boost as opt-in env switches (default 0, 69/69 .cu.o ISA byte-identical). Includes Sol + Fable external audit P1/P2 fixes: uniform blob gate, final-swap agate + resident cap bound, 0-slot layer recovery under ADAPT_FETCH=2, explicit/auto --adapt-async teardown, host-grouping ids reuse without extra D2H sync, STOP recheck, and strict numeric parsing. Verified via adapt_rank_test, 5 GPU parity suites, STRATA_ADAPT_CHECKRES=1 (0 mismatches), and full 4K/16K verify_gate bench on RX 6900 XT (384K Q6_K).
+---
+ docs/DETAILS.md                           |   5 +-
+ docs/SETTINGS.md                          |   8 +-
+ engine/CMakeLists.txt                     |   5 +
+ engine/include/strata/core/adapt_rank.hpp | 244 +++++++++++
+ engine/include/strata/prefill/prefill.hpp |   5 +
+ engine/src/core/adapt_rank_test.cpp       | 499 ++++++++++++++++++++++
+ engine/src/prefill/prefill.cpp            |  18 +
+ engine/src/program/generate.cpp           | 197 +++++++--
+ terminal/data/settings-register.json      | 210 +++++++++
+ 9 files changed, 1151 insertions(+), 40 deletions(-)
+ create mode 100644 engine/include/strata/core/adapt_rank.hpp
+ create mode 100644 engine/src/core/adapt_rank_test.cpp
+
+diff --git a/docs/DETAILS.md b/docs/DETAILS.md
+index e1cb99d77..fb345580d 100644
+--- a/docs/DETAILS.md
++++ b/docs/DETAILS.md
+@@ -1278,7 +1278,10 @@ them on your own card.
+ | --- | --- | --- | --- |
+ | `STRATA_ADAPT_OVERLAP=1` | One GPU, the whole arena in RAM, no `--adapt-async`, `--pipeline-windows`, `STRATA_ADAPT_LAG`, `STRATA_ADAPT_NOWAIT`, `STRATA_DMA_BATCH`; never on a layer split | The adaptive tier's copies land while the next window runs, with the same tokens. The startup log names the state and why it cannot run. | Gains on RTX A4000 and Tesla P100 (+4 to +8%), loses on an RTX 5070 under Windows and an RTX 5090 Laptop. Opt-in on every backend. With the per-card defaults set `STRATA_ADAPT_LAG=1 STRATA_ADAPT_NOWAIT=0` beside it. |
+ | `STRATA_ADAPT_LAG=2` | CUDA | The window takes the adaptive tier's swaps once they are two windows old. | Gains on a Tesla P100; on by default on sm_86 and sm_60. |
+-| `STRATA_ADAPT_FETCH=1\|2` | CUDA, one GPU, serial windows, a PCIe share (`--pcie-frac`), no `--batch`, `--pipeline-windows`, `--adapt-async`, `--pcie-mode dma\|direct`, `STRATA_ADAPT_OVERLAP=1` | The PCIe share takes each layer's most-routed misses, and a fetched expert routed at least `STRATA_ADAPT_FETCH_MIN` (1) and `STRATA_ADAPT_FETCH_MARGIN` (0.5) more than the layer's least-routed resident expert that the window does not route is copied straight into that expert's slot and becomes resident. `=2` leaves the tier's own swaps out of a layer where an admission ran since the tier's last round. The startup log names the state and why it cannot run; `STRATA_ADAPT_FETCH_VERIFY=1` (`strata generate`) reads every admitted slot back. | IQ3_S on an RTX PRO 5000 with a 3,896-slot cache (16% of the experts) and `--pcie-frac 0.25`: decode `=2` +10.2%, `=1` +5.0% (4 rounds, same-arm spread -0.8%), hit rate 54-61% to 71-78%; token forcing over 14,167 tokens: mismatch 2.73% against 2.53% and 2.53% for two unset arms, +0.19 pt (90% CI -0.02 to +0.42), PASS. Opt-in; the PR's NVFP4 pack gave -5.6% a round. Default `=2` on a compute capability 12.x card with 16 GiB or less (`=0` turns it off; the start line says when a run does not use it, for example in the resident RAM mode). 2x RTX 5060 Ti 16 GB, UD-Q4_K_XL, 3 paired rounds: decode +4 to +43% by kind (medians 1.087 to 1.325), hit rate 54.4% to 62.0%, KL ratio 0.948 [0.830, 1.063]. RTX 5070 12 GB, IQ3_S, 28 GiB RAM budget, 3 paired rounds: not used (resident RAM mode), decode medians 0.966 to 1.054 of `=0`, hit rate 53.6% and 53.5%. |
++| `STRATA_ADAPT_FETCH=1\|2` | CUDA, one GPU, serial windows, a PCIe share (`--pcie-frac`), no `--batch`, `--pipeline-windows`, `--adapt-async`, `--pcie-mode dma\|direct`, `STRATA_ADAPT_OVERLAP=1` | The PCIe share takes each layer's most-routed misses, and a fetched expert routed at least `STRATA_ADAPT_FETCH_MIN` (1) and `STRATA_ADAPT_FETCH_MARGIN` (0.5) more than the layer's least-routed resident expert that the window does not route is copied straight into that expert's slot and becomes resident. `=2` leaves the experts the PCIe share can fetch (the pinned ones) out of the tier's own swaps in a layer where the share fetched since the tier's last round; a layer with no expert in VRAM is left open. The startup log names the state and why it cannot run; `STRATA_ADAPT_FETCH_VERIFY=1` (`strata generate`) reads every admitted slot back. | IQ3_S on an RTX PRO 5000 with a 3,896-slot cache (16% of the experts) and `--pcie-frac 0.25`: decode `=2` +10.2%, `=1` +5.0% (4 rounds, same-arm spread -0.8%), hit rate 54-61% to 71-78%; token forcing over 14,167 tokens: mismatch 2.73% against 2.53% and 2.53% for two unset arms, +0.19 pt (90% CI -0.02 to +0.42), PASS. Opt-in; the PR's NVFP4 pack gave -5.6% a round. Default `=2` on a compute capability 12.x card with 16 GiB or less (`=0` turns it off; the start line says when a run does not use it, for example in the resident RAM mode). 2x RTX 5060 Ti 16 GB, UD-Q4_K_XL, 3 paired rounds: decode +4 to +43% by kind (medians 1.087 to 1.325), hit rate 54.4% to 62.0%, KL ratio 0.948 [0.830, 1.063]. RTX 5070 12 GB, IQ3_S, 28 GiB RAM budget, 3 paired rounds: not used (resident RAM mode), decode medians 0.966 to 1.054 of `=0`, hit rate 53.6% and 53.5%. |
++| `STRATA_ADAPT_SEED=1` | `--serve`, one GPU, serial windows, the adaptive tier on; no `--batch`, `--pipeline-windows`, `--adapt-async`, `--peer-device` or helper GPUs | The prompt pieces read in batches count each MoE layer's routed experts. The short pieces read through the decode windows and a prefix reused from the cache are not counted. After the read, every count of the adaptive tier keeps `STRATA_ADAPT_SEED_KEEP` (0.3) of itself. Each expert in VRAM gains its prompt count, scaled as if the prompt were `STRATA_ADAPT_SEED_TOKENS` (64) tokens. Of the experts not in VRAM, only the `STRATA_ADAPT_SEED_TOP` (32, over all layers together) with the most prompt entries gain. Then one adaptive round runs before the first decode window, with every layer open to the tier (also with `STRATA_ADAPT_FETCH=2`). A request read only through windows, or stopped, seeds nothing. Where the prompt path groups the experts on the host it hands on the ids it has; where they stay on the GPU it waits for them once per layer and chunk. A value that is not a number keeps its default. While the session tries the asynchronous tier on its own, the seed is off. The log has one line per seeded request. | Not measured yet. A port of basalt's `seed_usage_from_prompt`. |
++| `STRATA_ADAPT_ACROSS=1` | `--serve`, one GPU, the experts in the arena, no `--adapt-async`, `--peer-device`, helper GPUs or `--expert-cache-per-layer`; every layer's expert blob the same size, and every cache slot room for it | One ranking over all layers: the most-routed missing experts of any layer take the slots of the least-routed experts of any layer, but a layer's last expert in VRAM is never taken. A missing expert counts from 1.5 (2 per layer); the gain is still `--adapt-min-gain`. Without it each layer is ranked on its own. The start line says what stops it. While the session tries the asynchronous tier on its own, it is off. | Not measured yet. A port of basalt's `rank_swaps(across)`. |
++| `STRATA_ADAPT_SATBOOST=1` | `--serve`, the adaptive tier on, no `--adapt-async` | After a round whose ranking found 2 x `--adapt-swaps` swaps or more, the next round may take 4 x `--adapt-swaps` (at most 1,024, never fewer than `--adapt-swaps`; in the resident RAM mode at most as many as its exchange buffers hold). While the session tries the asynchronous tier on its own, it is off. | Not measured yet. A port of basalt's `kSatBoost`. |
+ | `STRATA_STAGE_PIN=1` | GGUF read in place | Page-locks the stage buffers the cache fill copies from. Unset, it stays off: with it on, IQ3_S decode was corrupted after a 4096-token prompt in an earlier release gate. | Keep off until that is fixed. |
+ | `STRATA_PCIE_BALANCE=1` | CUDA, one GPU, no `--batch`, no `--pcie-frac` | Each verify layer reads over PCIe the number of its missed experts that balances the two sides. | Helps an RTX A4000 arena (+5.6%), hurts others slightly. |
+ | `STRATA_GDN_CHUNKED=1` | CUDA, 128 or more SMs by itself (`=2` forces it); HIP gfx1100-gfx1102, gfx1150, gfx1151 | The DeltaNet recurrence of the prompt in chunks of 32 tokens (CUDA) or 16-token WMMA chunks (HIP). Changes rounding. | 1.8x on the recurrence on an RTX 5090; slower on smaller cards. See [AMD_HIP.md](AMD_HIP.md#opt-in-chunked-prompt-gdn-on-gfx11). |
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 4d32e150e..5ecb45b10 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -10,14 +10,20 @@ debugging and are kept in `terminal/data/settings-register.json`.
+ A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
+ puts it in the model's run configuration.
+ 
+-## Switches you can turn on (474)
++## Switches you can turn on (480)
+ 
+ Off unless you set them. The last column says where each one is described.
+ 
+ | Setting | Value | Applies to | Described in |
+ |---|---|---|---|
++| `STRATA_ADAPT_ACROSS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md) |
++| `STRATA_ADAPT_SATBOOST` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
++| `STRATA_ADAPT_SEED` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
++| `STRATA_ADAPT_SEED_KEEP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
++| `STRATA_ADAPT_SEED_TOKENS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
++| `STRATA_ADAPT_SEED_TOP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_ARENA_FALLBACK_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+ | `STRATA_ARENA_MMAP` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-2x-mi50/README.md) |
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 267ab240c..c731c0c94 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -543,6 +543,11 @@ if(STRATA_BUILD_TESTS)
+   target_include_directories(adapt_coverage_rules_test PRIVATE include)
+   add_test(NAME adapt_coverage_rules_test COMMAND adapt_coverage_rules_test)
+ 
++  # the serve adaptive tier's swap rules: per layer, STRATA_ADAPT_ACROSS / _SATBOOST / _SEED, the STRATA_ADAPT_FETCH=2 marks (header-only, no GPU)
++  add_executable(adapt_rank_test src/core/adapt_rank_test.cpp)
++  target_include_directories(adapt_rank_test PRIVATE include)
++  add_test(NAME adapt_rank_test COMMAND adapt_rank_test)
++
+   # the chunk a prompt piece below the walk floor lends its buffers for (the staged layout, not the rounded chunk's streamed one): header-only rule, no GPU
+   add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
+   target_include_directories(loan_rules_test PRIVATE include)
+diff --git a/engine/include/strata/core/adapt_rank.hpp b/engine/include/strata/core/adapt_rank.hpp
+new file mode 100644
+index 000000000..887de159f
+--- /dev/null
++++ b/engine/include/strata/core/adapt_rank.hpp
+@@ -0,0 +1,244 @@
++// include/strata/core/adapt_rank.hpp - the serve adaptive tier's choice of swaps as pure rules (no GPU needed to test).
++//
++// Per layer (the default): each layer's most-routed missing experts take the slots of that layer's least-routed residents.
++// STRATA_ADAPT_ACROSS=1: one ranking over every layer, so the slots follow the layers the conversation routes to (basalt's
++// rank_swaps(across)); only where every layer's blob has the same size and every slot has room for it, and never a layer's
++// last resident.  STRATA_ADAPT_SATBOOST=1: after a round whose ranking had kSatRatio x --adapt-swaps swaps or more, the next
++// round may take kSatBoost x as many (basalt's kSatBoost).  STRATA_ADAPT_SEED=1: the routing of the prompt just read seeds the
++// counts the ranking reads (basalt's seed_usage_from_prompt).
++#pragma once
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace strata::core {
++
++/// Expert `in` of `layer` takes the slot that expert `out` of layer `lout` holds; the per-layer rule always has lout == layer.
++struct AdaptSwap { float gain; int32_t layer, in, out, lout; };
++
++constexpr float kAdaptCandFloor = 2.0f;     ///< per layer: the count a missing expert needs to be a candidate
++constexpr float kAdaptAcrossFloor = 1.5f;   ///< across layers (basalt): every layer's residents compete, so a lower count
++constexpr size_t kSatRatio = 2;
++constexpr size_t kSatBoost = 4;
++constexpr size_t kSatMaxSwaps = 1024;       ///< a boosted round's ceiling (a larger --adapt-swaps is not boosted past itself)
++
++/// The per-layer ranking, swaps by gain.  `cand_ok(l, e)`: a missing expert the tier may copy in; `vict_ok(l, e)`: a resident
++/// it may evict.
++template <class CandOk, class VictOk>
++void adapt_rank_layers(const float* usage, const int32_t* res, int64_t n_layers, int64_t n_expert, float min_gain,
++                       CandOk&& cand_ok, VictOk&& vict_ok, std::vector<AdaptSwap>& swaps) {
++    swaps.clear();
++    std::vector<std::pair<float, int32_t>> cand, vict;
++    for (int64_t l = 0; l < n_layers; ++l) {
++        cand.clear();
++        vict.clear();
++        const float* u = usage + l * n_expert;
++        const int32_t* r = res + l * n_expert;
++        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
++            if (r[e] < 0) { if (u[e] >= kAdaptCandFloor && cand_ok(l, e)) cand.emplace_back(u[e], e); }
++            else if (vict_ok(l, e)) vict.emplace_back(u[e], e);
++        }
++        if (cand.empty() || vict.empty()) continue;
++        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
++        const size_t nc = std::min(cand.size(), vict.size());
++        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
++                          [](auto& a, auto& b) { return a.first < b.first; });
++        for (size_t i = 0; i < nc; ++i) {
++            if (cand[i].first < vict[i].first + min_gain) break;
++            swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
++        }
++    }
++    std::sort(swaps.begin(), swaps.end(), [](const AdaptSwap& a, const AdaptSwap& b) { return a.gain > b.gain; });
++}
++
++/// The ranking over every layer: the most-routed missing experts of any layer against the least-routed residents of any
++/// layer, ties by (layer, expert).  A count that is not finite counts as 0.  A layer's last resident is never a victim: a layer
++/// left without a slot could not win one back where STRATA_ADAPT_FETCH=2 holds its misses for the PCIe share, which admits
++/// only into a slot of the layer itself.
++template <class CandOk, class VictOk>
++void adapt_rank_across(const float* usage, const int32_t* res, int64_t n_layers, int64_t n_expert, float min_gain,
++                       CandOk&& cand_ok, VictOk&& vict_ok, std::vector<AdaptSwap>& swaps) {
++    swaps.clear();
++    struct Ent { float u; int32_t layer, e; };
++    std::vector<Ent> cand, vict;
++    std::vector<int64_t> left((size_t) std::max<int64_t>(0, n_layers), 0);   // per layer: the residents the round leaves
++    for (int64_t l = 0; l < n_layers; ++l) {
++        const float* u = usage + l * n_expert;
++        const int32_t* r = res + l * n_expert;
++        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
++            const float v = std::isfinite(u[e]) ? u[e] : 0.0f;
++            if (r[e] < 0) { if (v >= kAdaptAcrossFloor && cand_ok(l, e)) cand.push_back({v, (int32_t) l, e}); }
++            else {
++                ++left[(size_t) l];
++                if (vict_ok(l, e)) vict.push_back({v, (int32_t) l, e});
++            }
++        }
++    }
++    if (cand.empty() || vict.empty()) return;
++    std::sort(cand.begin(), cand.end(), [](const Ent& a, const Ent& b) {
++        return a.u != b.u ? a.u > b.u : std::tie(a.layer, a.e) < std::tie(b.layer, b.e);
++    });
++    std::sort(vict.begin(), vict.end(), [](const Ent& a, const Ent& b) {
++        return a.u != b.u ? a.u < b.u : std::tie(a.layer, a.e) > std::tie(b.layer, b.e);
++    });
++    std::vector<uint8_t> used(vict.size(), 0);
++    size_t first = 0;   // the first victim not taken; before it only taken ones, after it at most one per layer is held back
++    for (const Ent& c : cand) {
++        while (first < vict.size() && used[first]) ++first;
++        size_t j = first;
++        while (j < vict.size() && (used[j] || left[(size_t) vict[j].layer] <= 1)) ++j;
++        if (j == vict.size() || c.u < vict[j].u + min_gain) break;
++        used[j] = 1;
++        --left[(size_t) vict[j].layer];
++        swaps.push_back({c.u - vict[j].u, c.layer, c.e, vict[j].e, vict[j].layer});
++    }
++    std::stable_sort(swaps.begin(), swaps.end(), [](const AdaptSwap& a, const AdaptSwap& b) { return a.gain > b.gain; });
++}
++
++/// STRATA_ADAPT_FETCH=2: `fetched` gets the layers where the PCIe share fetched since the last round (their pinned misses are
++/// the admission's, not the tier's), but not a layer with no resident: the share admits only into a slot of the layer itself,
++/// so there the tier's ranking is the only way back.  Every mark is taken.  `fetched` stays empty unless a layer is marked,
++/// and keeps its storage from round to round.
++inline void take_fetched_layers(int fetch_admit, std::vector<uint8_t>& fetch_avail, const int32_t* res, int64_t n_layers,
++                                int64_t n_expert, std::vector<uint8_t>& fetched) {
++    fetched.clear();
++    if (fetch_admit == 2 && std::any_of(fetch_avail.begin(), fetch_avail.end(), [](uint8_t b) { return b != 0; })) {
++        fetched.assign((size_t) std::max<int64_t>(0, n_layers), 0);
++        for (size_t l = 0; l < fetched.size() && l < fetch_avail.size(); ++l) {
++            const int32_t* r = res + (int64_t) l * n_expert;
++            fetched[l] = fetch_avail[l] != 0 && std::any_of(r, r + n_expert, [](int32_t s) { return s >= 0; });
++        }
++    }
++    std::fill(fetch_avail.begin(), fetch_avail.end(), (uint8_t) 0);
++}
++
++/// STRATA_ADAPT_ACROSS: a slot may take another layer's expert only when every layer's blob has the same size (basalt's rule:
++/// a copy writes its own blob's bytes, so a smaller blob would leave the tail of a larger one in the slot, which the kernels'
++/// padded rows read) and every slot has room for it.
++inline bool across_slots_fit(const std::vector<uint64_t>& blob_bytes, const std::vector<uint64_t>& slot_room) {
++    if (blob_bytes.empty() || slot_room.empty()) return false;
++    const uint64_t b = blob_bytes.front();
++    return b > 0 && std::all_of(blob_bytes.begin(), blob_bytes.end(), [&](uint64_t x) { return x == b; }) &&
++           std::all_of(slot_room.begin(), slot_room.end(), [&](uint64_t r) { return r >= b; });
++}
++
++/// STRATA_ADAPT_SATBOOST: `cap` gives this round's swap cap, then records whether this round's ranking (`n_ranked` swaps
++/// before the cap) saturates the next one.  A boosted cap stays within kSatMaxSwaps and `room` (the resident RAM mode's
++/// exchange buffers), and is never below `base`.
++struct AdaptSatBoost {
++    bool saturated = false;
++    size_t cap(size_t base, size_t n_ranked, size_t room = kSatMaxSwaps) {
++        size_t c = base;
++        if (saturated && base > 0) {
++            const size_t lim = std::max(base, std::min(room, kSatMaxSwaps));
++            c = base > lim / kSatBoost ? lim : base * kSatBoost;
++        }
++        saturated = base > 0 && n_ranked / kSatRatio >= base;
++        return c;
++    }
++};
++
++/// A setting's value read whole: blanks around the number are allowed; an empty value, trailing text ("64junk", "abc") or a
++/// value out of the type's range is refused and leaves `v` as it was.
++namespace strict {
++inline bool strtod(const char* s, double& v) {
++    if (s == nullptr) return false;
++    char* end = nullptr;
++    errno = 0;
++    const double x = std::strtod(s, &end);
++    if (end == s || errno == ERANGE) return false;
++    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r' || *end == '\f' || *end == '\v') ++end;
++    if (*end != '\0') return false;
++    v = x;
++    return true;
++}
++inline bool strtoll(const char* s, int64_t& v) {
++    if (s == nullptr) return false;
++    char* end = nullptr;
++    errno = 0;
++    const long long x = std::strtoll(s, &end, 10);
++    if (end == s || errno == ERANGE) return false;
++    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r' || *end == '\f' || *end == '\v') ++end;
++    if (*end != '\0') return false;
++    v = (int64_t) x;
++    return true;
++}
++}  // namespace strict
++
++/// The routing of a prompt, counted per (layer, expert) while it is read.
++struct PromptRouteHist {
++    int64_t n_layers = 0, n_expert = 0;
++    std::vector<uint32_t> hist;   ///< [layer * n_expert + expert]
++    std::vector<int64_t> rows;    ///< per layer: the tokens counted
++    void reset(int64_t layers, int64_t experts) {
++        n_layers = std::max<int64_t>(0, layers);
++        n_expert = std::max<int64_t>(0, experts);
++        hist.assign((size_t) (n_layers * n_expert), 0);
++        rows.assign((size_t) n_layers, 0);
++    }
++    /// `n` ids of `layer` (tokens x `k`); an id outside [0, n_expert) is not counted
++    void add(int64_t layer, const int32_t* ids, int64_t n, int64_t k) {
++        if (layer < 0 || layer >= n_layers || ids == nullptr || n <= 0 || k <= 0) return;
++        uint32_t* h = hist.data() + layer * n_expert;
++        for (int64_t i = 0; i < n; ++i)
++            if (ids[i] >= 0 && ids[i] < n_expert && h[ids[i]] != std::numeric_limits<uint32_t>::max()) ++h[ids[i]];
++        rows[(size_t) layer] += n / k;
++    }
++    int64_t tokens() const { return rows.empty() ? 0 : *std::max_element(rows.begin(), rows.end()); }
++};
++
++/// The seed's shape (basalt's kSeedTokens, kSeedKeep, kSeedTop): STRATA_ADAPT_SEED_TOKENS, _KEEP, _TOP.
++struct AdaptSeedParams {
++    double tokens = 64.0;   ///< the prompt counts as this many tokens of decode routing (0 < tokens <= 1e6)
++    double keep = 0.3;      ///< what is left of every earlier count (0..1)
++    int64_t top = 32;       ///< the missing experts seeded, most prompt entries first (>= 0)
++};
++
++/// Each value out of its range (or not a number) back to its default.
++inline AdaptSeedParams adapt_seed_valid(AdaptSeedParams p) {
++    const AdaptSeedParams d;
++    if (!(p.tokens > 0.0 && p.tokens <= 1e6)) p.tokens = d.tokens;
++    if (!(p.keep >= 0.0 && p.keep <= 1.0)) p.keep = d.keep;
++    if (p.top < 0) p.top = d.top;
++    return p;
++}
++
++/// Every count decays to `keep`; a resident expert gains its prompt entries scaled to `tokens` tokens of usage, a missing one
++/// only when it is among the `top` with the most entries (ties: the lower index).  Returns the missing experts seeded.  An
++/// empty histogram, tables of another size or params out of range change nothing; a count that is not finite or below 0
++/// starts from 0.
++inline size_t seed_usage(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
++                         const std::vector<int32_t>& res, const AdaptSeedParams& p) {
++    if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || res.size() != usage.size()) return 0;
++    if (!(p.tokens > 0.0 && p.tokens <= 1e6) || !(p.keep >= 0.0 && p.keep <= 1.0) || p.top < 0) return 0;
++    std::vector<uint8_t> allow(hist.size(), 1);
++    std::vector<std::pair<uint32_t, size_t>> rank;
++    for (size_t i = 0; i < hist.size(); ++i) {
++        if (hist[i] == 0 || res[i] >= 0) continue;
++        allow[i] = 0;
++        rank.emplace_back(hist[i], i);
++    }
++    const size_t k = (uint64_t) p.top < (uint64_t) rank.size() ? (size_t) p.top : rank.size();
++    std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(), [](const auto& a, const auto& b) {
++        return a.first > b.first || (a.first == b.first && a.second < b.second);
++    });
++    for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
++    const double scale = p.tokens / (double) tokens;
++    constexpr double kMax = (double) std::numeric_limits<float>::max();
++    for (size_t i = 0; i < hist.size(); ++i) {
++        const double old = std::isfinite(usage[i]) && usage[i] > 0.0f ? (double) usage[i] : 0.0;
++        const double add = allow[i] ? std::min(p.tokens, scale * (double) hist[i]) : 0.0;
++        usage[i] = (float) std::min(kMax, old * p.keep + add);
++    }
++    return k;
++}
++
++}  // namespace strata::core
+diff --git a/engine/include/strata/prefill/prefill.hpp b/engine/include/strata/prefill/prefill.hpp
+index 7a110cdcc..f6612f1fc 100644
+--- a/engine/include/strata/prefill/prefill.hpp
++++ b/engine/include/strata/prefill/prefill.hpp
+@@ -265,6 +265,11 @@ public:
+     /// 149-prefetch (STRATA_RAM_ADAPT2): a layer's routed expert ids (T x k, -1 = none) after the prompt path downloaded them
+     /// for its grouping on the host; a policy may count them. Not called on the paths that keep the ids on the GPU.
+     std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_routes;
++    /// STRATA_ADAPT_SEED: every MoE layer's routed expert ids (T x k) of the batched prompt paths (run_impl's chunks and
++    /// lm_run's super-chunks).  The short pieces a caller reads through its verify windows and a prefix it reuses from the KV
++    /// cache do not come here.  Where the path downloads the ids for its grouping on the host they are handed on from there;
++    /// where they stay on the GPU they are read back (a stream sync per layer and chunk).  Unset (the default): nothing is read.
++    std::function<void(int64_t layer, const int32_t* ids, int64_t n)> on_prompt_routes;
+     int64_t stopped_at() const { return stopped_at_; }
+     /// KVA: the end of the positions the last run approximated (they are a prefix: chunks from the run's first position
+     /// on), i.e. the first position whose final rows are real; 0 when that run approximated nothing.  Raised chunk by
+diff --git a/engine/src/core/adapt_rank_test.cpp b/engine/src/core/adapt_rank_test.cpp
+new file mode 100644
+index 000000000..874d743ca
+--- /dev/null
++++ b/engine/src/core/adapt_rank_test.cpp
+@@ -0,0 +1,499 @@
++// src/core/adapt_rank_test.cpp - the serve adaptive tier's swap rules (adapt_rank.hpp): the per-layer default, STRATA_ADAPT_ACROSS,
++// STRATA_ADAPT_SATBOOST, STRATA_ADAPT_SEED and the STRATA_ADAPT_FETCH=2 layer marks; no GPU needed.
++#include "strata/core/adapt_rank.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <limits>
++#include <random>
++#include <set>
++#include <utility>
++#include <vector>
++
++static int fails = 0;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
++
++using namespace strata::core;
++
++namespace {
++
++// The serve tier's per-layer ranking as it was written inline in generate.cpp before adapt_rank.hpp (0.2.25): the default
++// must choose exactly these swaps, in this order.
++struct OldSwap { float gain; int32_t layer, in, out; };
++template <class CandOk, class VictOk>
++std::vector<OldSwap> old_rank(const std::vector<float>& usage, const std::vector<int32_t>& res, int64_t n_layers, int64_t n_expert,
++                              float min_gain, CandOk cand_ok, VictOk vict_ok) {
++    std::vector<OldSwap> swaps;
++    std::vector<std::pair<float, int32_t>> cand, vict;
++    for (int64_t l = 0; l < n_layers; ++l) {
++        cand.clear();
++        vict.clear();
++        const float* u = usage.data() + l * n_expert;
++        const int32_t* r = res.data() + l * n_expert;
++        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
++            if (r[e] < 0) { if (u[e] >= 2.0f && cand_ok(l, e)) cand.emplace_back(u[e], e); }
++            else if (vict_ok(l, e)) vict.emplace_back(u[e], e);
++        }
++        if (cand.empty() || vict.empty()) continue;
++        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
++        const size_t nc = std::min(cand.size(), vict.size());
++        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
++                          [](auto& a, auto& b) { return a.first < b.first; });
++        for (size_t i = 0; i < nc; ++i) {
++            if (cand[i].first < vict[i].first + min_gain) break;
++            swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
++        }
++    }
++    std::sort(swaps.begin(), swaps.end(), [](const OldSwap& a, const OldSwap& b) { return a.gain > b.gain; });
++    return swaps;
++}
++
++// A residency table of `n_layers` x `n_expert` with `per_layer` residents per layer in distinct slots.
++std::vector<int32_t> table(int64_t n_layers, int64_t n_expert, int per_layer) {
++    std::vector<int32_t> res((size_t) (n_layers * n_expert), -1);
++    int32_t slot = 0;
++    for (int64_t l = 0; l < n_layers; ++l)
++        for (int e = 0; e < per_layer; ++e) res[(size_t) (l * n_expert + e)] = slot++;
++    return res;
++}
++
++// What the serve tier does with a round: the victim's slot goes to the incoming expert.  False when a swap would move a slot
++// that is not where the swap says, or would put an expert into VRAM twice.
++bool apply(std::vector<int32_t>& res, int64_t n_expert, const std::vector<AdaptSwap>& swaps) {
++    for (const AdaptSwap& s : swaps) {
++        const size_t out = (size_t) s.lout * (size_t) n_expert + (size_t) s.out;
++        const size_t in = (size_t) s.layer * (size_t) n_expert + (size_t) s.in;
++        if (res[out] < 0 || res[in] >= 0) return false;
++        res[in] = res[out];
++        res[out] = -1;
++    }
++    return true;
++}
++
++bool slots_unique(const std::vector<int32_t>& res, size_t expect) {
++    std::set<int32_t> seen;
++    for (int32_t r : res)
++        if (r >= 0 && !seen.insert(r).second) return false;
++    return seen.size() == expect;
++}
++
++const auto any_ok = [](int64_t, int32_t) { return true; };
++
++}  // namespace
++
++int main() {
++    // ---- the per-layer default: the same swaps, in the same order, as the inline rule it replaced (many ties on purpose)
++    {
++        std::mt19937 rng(1234);
++        for (int trial = 0; trial < 300; ++trial) {
++            const int64_t L = 1 + (int64_t) (rng() % 6), E = 4 + (int64_t) (rng() % 28);
++            std::vector<float> usage((size_t) (L * E));
++            std::vector<int32_t> res((size_t) (L * E), -1);
++            std::vector<uint8_t> blocked((size_t) (L * E)), pinned((size_t) (L * E));
++            int32_t slot = 0;
++            for (size_t i = 0; i < usage.size(); ++i) {
++                usage[i] = (float) (rng() % 9) * 0.5f;   // 0, 0.5 ... 4.0: ties everywhere
++                if (rng() % 3 == 0) res[i] = slot++;
++                blocked[i] = rng() % 5 == 0;
++                pinned[i] = rng() % 7 == 0;
++            }
++            auto cand_ok = [&](int64_t l, int32_t e) { return blocked[(size_t) (l * E + e)] == 0; };
++            auto vict_ok = [&](int64_t l, int32_t e) { return pinned[(size_t) (l * E + e)] == 0; };
++            const float gain = trial % 2 ? 1.5f : 0.5f;
++            const std::vector<OldSwap> want = old_rank(usage, res, L, E, gain, cand_ok, vict_ok);
++            std::vector<AdaptSwap> got;
++            adapt_rank_layers(usage.data(), res.data(), L, E, gain, cand_ok, vict_ok, got);
++            bool same = got.size() == want.size();
++            for (size_t i = 0; same && i < got.size(); ++i)
++                same = got[i].gain == want[i].gain && got[i].layer == want[i].layer && got[i].in == want[i].in &&
++                       got[i].out == want[i].out && got[i].lout == got[i].layer;
++            CHECK(same);
++        }
++    }
++
++    // ---- across: a layer that routes more experts than its slots hold takes slots of a quiet layer
++    {
++        const int64_t L = 2, E = 8;
++        std::vector<int32_t> res = table(L, E, 3);   // layer 0: experts 0-2 in slots 0-2; layer 1: experts 0-2 in slots 3-5
++        std::vector<float> usage((size_t) (L * E), 0.0f);
++        usage[0] = usage[1] = usage[2] = 9.0f;         // layer 0's residents are busy
++        usage[3] = 8.0f; usage[4] = 7.0f;              // and two of its missing experts are routed a lot
++        usage[8 + 0] = 0.0f; usage[8 + 1] = 0.5f; usage[8 + 2] = 6.0f;   // layer 1 is quiet but for expert 2
++        std::vector<AdaptSwap> per;
++        adapt_rank_layers(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, per);
++        CHECK(per.empty());                            // per layer: layer 0's slots are all busy, nothing moves
++        std::vector<AdaptSwap> sw;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 2);
++        if (sw.size() == 2) {
++            CHECK(sw[0].layer == 0 && sw[0].in == 3 && sw[0].lout == 1 && sw[0].out == 0 && sw[0].gain == 8.0f);
++            CHECK(sw[1].layer == 0 && sw[1].in == 4 && sw[1].lout == 1 && sw[1].out == 1 && sw[1].gain == 6.5f);
++        }
++        std::vector<int32_t> after = res;
++        CHECK(apply(after, E, sw));
++        CHECK(slots_unique(after, 6));                // every slot still holds one expert
++        CHECK(after[3] == 3 && after[4] == 4);        // layer 0's new experts sit in layer 1's old slots
++        CHECK(after[8 + 0] < 0 && after[8 + 1] < 0 && after[8 + 2] == 5);
++    }
++
++    // ---- across: random rounds keep the slots a one-to-one map (no victim or candidate twice, no slot lost or shared)
++    {
++        std::mt19937 rng(77);
++        for (int trial = 0; trial < 300; ++trial) {
++            const int64_t L = 2 + (int64_t) (rng() % 5), E = 6 + (int64_t) (rng() % 20);
++            std::vector<int32_t> res((size_t) (L * E), -1);
++            std::vector<float> usage((size_t) (L * E));
++            std::vector<uint8_t> pinned((size_t) (L * E));
++            int32_t slots = 0;
++            for (size_t i = 0; i < usage.size(); ++i) {
++                usage[i] = (float) (rng() % 13) * 0.5f;
++                if (rng() % 3 == 0) res[i] = slots++;
++                pinned[i] = rng() % 6 == 0;
++            }
++            auto vict_ok = [&](int64_t l, int32_t e) { return pinned[(size_t) (l * E + e)] == 0; };
++            std::vector<AdaptSwap> sw;
++            adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, vict_ok, sw);
++            std::set<std::pair<int32_t, int32_t>> ins, outs;
++            bool ok = true;
++            for (size_t i = 0; i < sw.size(); ++i) {
++                ok = ok && ins.insert({sw[i].layer, sw[i].in}).second && outs.insert({sw[i].lout, sw[i].out}).second;
++                ok = ok && vict_ok(sw[i].lout, sw[i].out) && sw[i].gain >= 1.5f;
++                ok = ok && (i == 0 || sw[i - 1].gain >= sw[i].gain);
++            }
++            CHECK(ok);
++            std::vector<int32_t> after = res;
++            CHECK(apply(after, E, sw));
++            CHECK(slots_unique(after, (size_t) slots));
++            bool kept = true;                             // a layer with a resident before still has one
++            for (int64_t l = 0; l < L; ++l) {
++                const auto r0 = res.begin() + l * E, r1 = after.begin() + l * E;
++                const auto held = [](int32_t s) { return s >= 0; };
++                kept = kept && (std::none_of(r0, r0 + E, held) || std::any_of(r1, r1 + E, held));
++            }
++            CHECK(kept);
++            std::vector<AdaptSwap> again;
++            adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, vict_ok, again);
++            bool same = again.size() == sw.size();
++            for (size_t i = 0; same && i < sw.size(); ++i)
++                same = again[i].layer == sw[i].layer && again[i].in == sw[i].in && again[i].lout == sw[i].lout && again[i].out == sw[i].out;
++            CHECK(same);                                  // the same counts give the same round
++        }
++    }
++
++    // ---- across: a count that is not finite neither ranks as a candidate nor poisons the order; such a resident counts as 0
++    {
++        const int64_t L = 2, E = 4;
++        std::vector<int32_t> res = table(L, E, 2);
++        std::vector<float> usage((size_t) (L * E), 1.0f);
++        usage[2] = std::numeric_limits<float>::quiet_NaN();   // missing in layer 0
++        usage[3] = std::numeric_limits<float>::infinity();    // missing in layer 0
++        usage[4 + 0] = std::numeric_limits<float>::quiet_NaN();   // resident in layer 1
++        usage[4 + 2] = 5.0f;                                       // missing in layer 1
++        std::vector<AdaptSwap> sw;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].layer == 1 && sw[0].in == 2 && sw[0].lout == 1 && sw[0].out == 0 && sw[0].gain == 5.0f);
++    }
++
++    // ---- across: equal counts go in (layer, expert) order, candidates from the lowest, victims from the highest
++    {
++        const int64_t L = 2, E = 4;
++        std::vector<int32_t> res = table(L, E, 3);   // experts 0-2 of each layer resident
++        std::vector<float> usage((size_t) (L * E), 1.0f);
++        usage[3] = usage[4 + 3] = 5.0f;              // expert 3 of each layer missing, both routed alike
++        std::vector<AdaptSwap> sw;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 2);
++        if (sw.size() == 2) {
++            CHECK(sw[0].layer == 0 && sw[0].in == 3 && sw[0].lout == 1 && sw[0].out == 2 && sw[0].gain == 4.0f);
++            CHECK(sw[1].layer == 1 && sw[1].in == 3 && sw[1].lout == 1 && sw[1].out == 1 && sw[1].gain == 4.0f);
++        }
++    }
++
++    // ---- across: a layer's last resident is never a victim
++    {
++        const int64_t L = 2, E = 4;
++        std::vector<int32_t> res((size_t) (L * E), -1);
++        res[0] = 0; res[1] = 1; res[4 + 0] = 2;      // layer 0: experts 0, 1; layer 1: expert 0 alone
++        std::vector<float> usage((size_t) (L * E), 0.0f);
++        usage[0] = usage[1] = 9.0f;                   // layer 0's residents are busy
++        usage[2] = 8.0f;                              // and its missing expert 2 is routed a lot
++        std::vector<AdaptSwap> sw;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.empty());                            // layer 1's only slot (count 0) stays layer 1's
++        res[4 + 1] = 3;                               // a second resident of layer 1
++        usage[4 + 1] = 0.5f;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].layer == 0 && sw[0].in == 2 && sw[0].lout == 1 && sw[0].out == 0 && sw[0].gain == 8.0f);
++
++        // all counts alike: the victims of the highest (layer, expert) first, until a layer is down to one slot
++        std::vector<int32_t> r2 = table(L, E, 2);
++        std::vector<float> u2((size_t) (L * E), 1.0f);
++        u2[2] = u2[3] = u2[4 + 2] = u2[4 + 3] = 5.0f;
++        adapt_rank_across(u2.data(), r2.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 2);
++        if (sw.size() == 2) {
++            CHECK(sw[0].layer == 0 && sw[0].in == 2 && sw[0].lout == 1 && sw[0].out == 1);
++            CHECK(sw[1].layer == 0 && sw[1].in == 3 && sw[1].lout == 0 && sw[1].out == 1);
++        }
++        std::vector<int32_t> after = r2;
++        CHECK(apply(after, E, sw));
++        CHECK(slots_unique(after, 4));
++        CHECK(after[4 + 0] >= 0);                     // layer 1 keeps expert 0
++    }
++
++    // ---- STRATA_ADAPT_FETCH=2: a fetched layer's marks are taken; its pinned misses stay the admission's, its residents may
++    // still be evicted across layers
++    {
++        const std::vector<int32_t> r3 = table(3, 2, 1);   // every layer has a resident
++        std::vector<uint8_t> avail = {1, 0, 1};
++        std::vector<uint8_t> fetched;
++        take_fetched_layers(2, avail, r3.data(), 3, 2, fetched);
++        CHECK((fetched == std::vector<uint8_t>{1, 0, 1}));
++        CHECK((avail == std::vector<uint8_t>{0, 0, 0}));
++        avail = {1, 1, 0};
++        take_fetched_layers(1, avail, r3.data(), 3, 2, fetched);
++        CHECK(fetched.empty());                           // =1 holds no layer back
++        CHECK((avail == std::vector<uint8_t>{0, 0, 0}));
++        take_fetched_layers(2, avail, r3.data(), 3, 2, fetched);
++        CHECK(fetched.empty());                           // no mark
++        std::vector<uint8_t> none, idle;
++        for (int round = 0; round < 3; ++round) take_fetched_layers(0, none, r3.data(), 3, 2, idle);
++        CHECK(idle.empty() && idle.capacity() == 0);      // the default path never allocates for it
++
++        const int64_t L = 2, E = 4;
++        std::vector<int32_t> res = table(L, E, 2);
++        std::vector<float> usage((size_t) (L * E), 0.0f);
++        usage[0] = usage[1] = 6.0f;             // layer 0 (fetched): busy residents
++        usage[2] = 9.0f;                        // layer 0: a pinned miss (the PCIe share's)
++        usage[4 + 2] = 8.0f;                    // layer 1 (not fetched): a pinned miss
++        avail = {1, 0};
++        take_fetched_layers(2, avail, res.data(), L, E, fetched);
++        auto cand_ok = [&](int64_t l, int32_t) { return fetched.empty() || !fetched[(size_t) l]; };   // every miss here is pinned
++        std::vector<AdaptSwap> sw;
++        adapt_rank_layers(usage.data(), res.data(), L, E, 1.5f, cand_ok, any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].layer == 1 && sw[0].in == 2 && sw[0].lout == 1);
++        usage[4 + 0] = usage[4 + 1] = 7.0f;     // layer 1's own residents are busy now: across, a quiet fetched-layer slot does
++        usage[1] = 0.0f;
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, cand_ok, any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].layer == 1 && sw[0].in == 2 && sw[0].lout == 0 && sw[0].out == 1);
++    }
++
++    // ---- STRATA_ADAPT_FETCH=2 with across: a layer left without a slot is not held back, so it wins one back
++    {
++        const int64_t L = 2, E = 4;
++        std::vector<int32_t> res((size_t) (L * E), -1);
++        res[0] = 0; res[1] = 1; res[2] = 2;          // layer 0 holds every slot; layer 1 has none
++        std::vector<float> usage((size_t) (L * E), 0.0f);
++        usage[1] = 0.5f; usage[2] = 9.0f;
++        usage[4 + 1] = 8.0f;                         // layer 1's miss, pinned (the PCIe share's), routed a lot
++        std::vector<uint8_t> avail = {1, 1}, fetched;   // the share fetched in both layers since the last round
++        take_fetched_layers(2, avail, res.data(), L, E, fetched);
++        CHECK((fetched == std::vector<uint8_t>{1, 0}));
++        auto cand_ok = [&](const std::vector<uint8_t>& f) {   // every miss here is pinned
++            return [&f](int64_t l, int32_t) { return f.empty() || !f[(size_t) l]; };
++        };
++        std::vector<AdaptSwap> sw;
++        const std::vector<uint8_t> both = {1, 1};    // were layer 1 held back too, nothing could give it a slot
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, cand_ok(both), any_ok, sw);
++        CHECK(sw.empty());
++        adapt_rank_across(usage.data(), res.data(), L, E, 1.5f, cand_ok(fetched), any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].layer == 1 && sw[0].in == 1 && sw[0].lout == 0 && sw[0].out == 0 && sw[0].gain == 8.0f);
++        std::vector<int32_t> after = res;
++        CHECK(apply(after, E, sw));
++        CHECK(after[4 + 1] == 0);                    // layer 1 has a slot again
++    }
++
++    // ---- across only where every layer's blob has the same size (basalt) and every slot has room for it
++    {
++        CHECK(across_slots_fit({100, 100, 100}, {100, 100, 100, 100}));
++        CHECK(across_slots_fit({100, 100}, {100, 128, 120}));          // a slot may be larger than the blob
++        CHECK(!across_slots_fit({100, 120}, {100, 100, 120, 120}));   // per-layer sized slots: back to per layer
++        CHECK(!across_slots_fit({100, 120}, {120, 120, 128}));        // room for both, but the blobs differ in size
++        CHECK(!across_slots_fit({100, 100}, {100, 99}));              // one slot too small
++        CHECK(!across_slots_fit({}, {100}));
++        CHECK(!across_slots_fit({100}, {}));
++        CHECK(!across_slots_fit({0, 0}, {100}));
++    }
++
++    // ---- STRATA_ADAPT_SATBOOST: 4x after a round with 2x the cap's candidates, back once the ranking is short again
++    {
++        AdaptSatBoost sb;
++        CHECK(sb.cap(96, 191) == 96);    // 191 < 192: not saturated
++        CHECK(sb.cap(96, 192) == 96);    // this round saturates the next
++        CHECK(sb.cap(96, 50) == 384);    // boosted; 50 < 192 ends it
++        CHECK(sb.cap(96, 500) == 96);
++        CHECK(sb.cap(96, 0) == 384);
++        CHECK(sb.cap(96, 0) == 96);
++        AdaptSatBoost big;
++        CHECK(big.cap(300, 600) == 300);
++        CHECK(big.cap(300, 0) == 1024);   // 4 x 300 is past the ceiling
++        AdaptSatBoost huge;
++        const size_t base = std::numeric_limits<size_t>::max() / 2;
++        CHECK(huge.cap(base, std::numeric_limits<size_t>::max()) == base);
++        CHECK(huge.cap(base, 0) == base);   // never past --adapt-swaps itself when that is above the ceiling, never wrapped
++        AdaptSatBoost zero;
++        CHECK(zero.cap(0, 1000) == 0);
++        CHECK(zero.cap(0, 1000) == 0);
++        AdaptSatBoost ram;                // the resident RAM mode: a boosted round stays within the exchange buffers
++        CHECK(ram.cap(48, 96, 96) == 48);
++        CHECK(ram.cap(48, 96, 96) == 96);   // 4 x 48 is past the 96 buffers
++        CHECK(ram.cap(48, 0, 160) == 160);
++        CHECK(ram.cap(48, 0, 160) == 48);
++        AdaptSatBoost small;
++        CHECK(small.cap(10, 20, 192) == 10);
++        CHECK(small.cap(10, 0, 192) == 40);   // within the buffers: the plain boost
++        AdaptSatBoost low;
++        CHECK(low.cap(96, 500, 50) == 96);
++        CHECK(low.cap(96, 500, 50) == 96);   // buffers below --adapt-swaps: no boost, and never below --adapt-swaps
++        CHECK(low.cap(96, 0, 0) == 96);
++    }
++
++    // ---- the prompt histogram: bad ids and layers are not counted, a count saturates instead of wrapping
++    {
++        PromptRouteHist h;
++        h.reset(2, 4);
++        const int32_t ids0[] = {0, 1, 1, 3, -1, 4, 2, 1};   // 4 tokens x k = 2
++        h.add(0, ids0, 8, 2);
++        h.add(5, ids0, 8, 2);
++        h.add(-1, ids0, 8, 2);
++        h.add(1, nullptr, 8, 2);
++        CHECK((h.hist == std::vector<uint32_t>{1, 3, 1, 1, 0, 0, 0, 0}));
++        CHECK(h.rows[0] == 4 && h.rows[1] == 0 && h.tokens() == 4);
++        const int32_t ids1[] = {2, 3};
++        h.add(1, ids1, 2, 2);
++        CHECK(h.tokens() == 4);
++        h.hist[4 + 2] = std::numeric_limits<uint32_t>::max() - 1;
++        h.add(1, ids1, 2, 2);
++        h.add(1, ids1, 2, 2);
++        CHECK(h.hist[4 + 2] == std::numeric_limits<uint32_t>::max());
++        PromptRouteHist empty;
++        CHECK(empty.tokens() == 0);
++    }
++
++    // ---- the seed: earlier counts decay to `keep`, residents gain their share, only the top missing experts are seeded
++    {
++        AdaptSeedParams p;   // 64 tokens, keep 0.3, top 32
++        const std::vector<int32_t> res = {0, -1, -1, -1, 1, -1};
++        std::vector<float> usage = {10.0f, 10.0f, 0.0f, 0.0f, 0.0f, 2.0f};
++        const std::vector<uint32_t> hist = {32, 0, 16, 8, 0, 8};   // of 64 prompt tokens
++        p.top = 2;   // the missing ones with entries: 2 (16), 3 (8), 5 (8): 2 and 3 (the tie goes to the lower index)
++        CHECK(seed_usage(usage, hist, 64, res, p) == 2);
++        CHECK(std::fabs(usage[0] - 35.0f) < 1e-4f);   // 10 x 0.3 + 32 x 64 / 64
++        CHECK(std::fabs(usage[1] - 3.0f) < 1e-4f);    // decayed, no entries
++        CHECK(std::fabs(usage[2] - 16.0f) < 1e-4f);
++        CHECK(std::fabs(usage[3] - 8.0f) < 1e-4f);
++        CHECK(std::fabs(usage[4] - 0.0f) < 1e-6f);
++        CHECK(std::fabs(usage[5] - 0.6f) < 1e-4f);    // not in the top 2: decayed only
++
++        std::vector<float> u2 = {5.0f, 5.0f};
++        const std::vector<float> u2_before = u2;
++        CHECK(seed_usage(u2, {0, 0}, 0, {0, -1}, AdaptSeedParams{}) == 0);           // an empty prompt changes nothing
++        CHECK(u2 == u2_before);
++        CHECK(seed_usage(u2, {1}, 10, {0, -1}, AdaptSeedParams{}) == 0);             // tables of another size
++        CHECK(u2 == u2_before);
++        AdaptSeedParams bad;
++        bad.keep = 2.0f;
++        CHECK(seed_usage(u2, {1, 1}, 10, {0, -1}, bad) == 0);
++        bad = AdaptSeedParams{};
++        bad.tokens = std::numeric_limits<double>::quiet_NaN();
++        CHECK(seed_usage(u2, {1, 1}, 10, {0, -1}, bad) == 0);
++        CHECK(u2 == u2_before);
++
++        std::vector<float> u3 = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -4.0f,
++                                 std::numeric_limits<float>::max()};
++        const std::vector<uint32_t> h3 = {4, 4, 4, 1000};   // the last is past the 10 tokens read: bad data, capped at 64
++        AdaptSeedParams one;
++        one.keep = 1.0f;
++        seed_usage(u3, h3, 10, {0, 1, 2, 3}, one);
++        CHECK(std::fabs(u3[0] - 25.6f) < 1e-3f);   // 0 + 4 x 64 / 10
++        CHECK(std::fabs(u3[1] - 25.6f) < 1e-3f);
++        CHECK(std::fabs(u3[2] - 25.6f) < 1e-3f);
++        CHECK(std::isfinite(u3[3]) && u3[3] == std::numeric_limits<float>::max());
++
++        // seeded, the prompt's missing expert is a candidate of the very next round (it was not before)
++        const int64_t L = 1, E = 4;
++        std::vector<int32_t> r4 = table(L, E, 2);   // experts 0, 1 resident
++        std::vector<float> u4 = {3.0f, 3.0f, 0.0f, 1.0f};
++        std::vector<AdaptSwap> sw;
++        adapt_rank_layers(u4.data(), r4.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.empty());
++        AdaptSeedParams sp;
++        CHECK(seed_usage(u4, {0, 16, 48, 0}, 64, r4, sp) == 1);   // expert 2: 48 of 64 tokens
++        adapt_rank_layers(u4.data(), r4.data(), L, E, 1.5f, any_ok, any_ok, sw);
++        CHECK(sw.size() == 1);
++        if (sw.size() == 1) CHECK(sw[0].in == 2 && sw[0].out == 0);   // expert 0 (0.9) is now the quietest resident
++    }
++
++    // ---- the seed's settings: basalt's values by default, each value out of range back to its default
++    {
++        const AdaptSeedParams d;
++        CHECK(d.tokens == 64.0 && d.keep == 0.3 && d.top == 32);
++        const AdaptSeedParams s = adapt_seed_valid({128.0, 0.5, 256});
++        CHECK(s.tokens == 128.0 && s.keep == 0.5 && s.top == 256);
++        const AdaptSeedParams z = adapt_seed_valid({1e6, 0.0, 0});
++        CHECK(z.tokens == 1e6 && z.keep == 0.0 && z.top == 0);
++        const AdaptSeedParams one = adapt_seed_valid({16.0, 1.0, 5});
++        CHECK(one.tokens == 16.0 && one.keep == 1.0 && one.top == 5);
++        const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
++        for (const AdaptSeedParams bad : {AdaptSeedParams{0.0, -0.1, -1}, AdaptSeedParams{-5.0, 1.5, -100},
++                                          AdaptSeedParams{nan, nan, -1}, AdaptSeedParams{inf, inf, -1},
++                                          AdaptSeedParams{1e6 + 1.0, -inf, -1}}) {
++            const AdaptSeedParams b = adapt_seed_valid(bad);
++            CHECK(b.tokens == 64.0 && b.keep == 0.3 && b.top == 32);
++        }
++        CHECK(adapt_seed_valid({128.0, 2.0, 7}).keep == 0.3);   // one bad value does not reset the others
++        CHECK(adapt_seed_valid({128.0, 2.0, 7}).tokens == 128.0);
++        CHECK(adapt_seed_valid({128.0, 2.0, 7}).top == 7);
++        AdaptSeedParams neg_top;
++        neg_top.top = -1;
++        std::vector<float> u = {1.0f};
++        CHECK(seed_usage(u, {1}, 1, {-1}, neg_top) == 0 && u[0] == 1.0f);   // a top below 0 seeds nothing
++    }
++
++    // ---- the seed's settings are read whole: an empty value, "abc" or "64junk" keeps the default
++    {
++        double d = 7.0;
++        CHECK(strict::strtod("0.5", d) && d == 0.5);
++        CHECK(strict::strtod("  1e3 \n", d) && d == 1000.0);
++        d = 7.0;
++        CHECK(!strict::strtod("abc", d) && d == 7.0);
++        CHECK(!strict::strtod("64junk", d) && d == 7.0);
++        CHECK(!strict::strtod("0.5 x", d) && d == 7.0);
++        CHECK(!strict::strtod("", d) && d == 7.0);
++        CHECK(!strict::strtod("   ", d) && d == 7.0);
++        CHECK(!strict::strtod("1e999", d) && d == 7.0);
++        CHECK(!strict::strtod(nullptr, d) && d == 7.0);
++        int64_t n = 5;
++        CHECK(strict::strtoll(" 256 ", n) && n == 256);
++        CHECK(strict::strtoll("-3", n) && n == -3);
++        n = 5;
++        CHECK(!strict::strtoll("64junk", n) && n == 5);
++        CHECK(!strict::strtoll("abc", n) && n == 5);
++        CHECK(!strict::strtoll("12.5", n) && n == 5);
++        CHECK(!strict::strtoll("", n) && n == 5);
++        CHECK(!strict::strtoll("99999999999999999999", n) && n == 5);
++        // as the serve start reads them (read as 0, KEEP=abc would erase every count and TOP=abc seed no missing expert)
++        AdaptSeedParams p;
++        strict::strtod("64junk", p.tokens);
++        strict::strtod("abc", p.keep);
++        strict::strtoll("abc", p.top);
++        p = adapt_seed_valid(p);
++        CHECK(p.tokens == 64.0 && p.keep == 0.3 && p.top == 32);
++        AdaptSeedParams q;
++        strict::strtod(" 128 ", q.tokens);
++        strict::strtod("0.5", q.keep);
++        strict::strtoll("256", q.top);
++        q = adapt_seed_valid(q);
++        CHECK(q.tokens == 128.0 && q.keep == 0.5 && q.top == 256);
++    }
++
++    if (fails == 0) std::printf("adapt_rank_test: OK\n");
++    return fails == 0 ? 0 : 1;
++}
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 390fd50ab..ad6c922fe 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -3213,6 +3213,21 @@ void peer_had_signs(PeerPrefill& P) {
+         if (lay.fmt[l].had_d)
+             P.had_sh[l] = strata::kernels::hadamard_device_signs(lay.fmt[l].d_signs, (int) lay.fmt[l].n_ff);
+ }
++
++// Prefill::on_prompt_routes where the routed ids stay on the GPU: the layer's ids, read back once the router has run on `stream`
++bool tell_prompt_routes(const std::function<void(int64_t, const int32_t*, int64_t)>& f, int64_t layer, const int32_t* ids,
++                        int64_t n, void* stream, std::string& err) {
++    static thread_local std::vector<int32_t> host;
++    host.resize((size_t) n);
++    cudaError_t e = cudaMemcpyAsync(host.data(), ids, (size_t) n * sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
++    if (e == cudaSuccess) e = cudaStreamSynchronize((cudaStream_t) stream);
++    if (e != cudaSuccess) {
++        err = std::string("prefill: the routed ids' read-back for the adaptive seed failed: ") + cudaGetErrorString(e);
++        return false;
++    }
++    f(layer, host.data(), n);
++    return true;
++}
+ }  // namespace
+ 
+ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
+@@ -5772,6 +5787,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
+ #endif
+                     if (fused_l) {
++                        if (on_prompt_routes && !tell_prompt_routes(on_prompt_routes, l, m.ids, T * K, m.cs, err)) return false;
+                         constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
+                         const bool fp4_nat = fused_nat && !had_gu && !had_d && mmq_gt == kTypeNvfp4 &&
+                                              mmq_dt == kTypeNvfp4 && fp4_tc::wanted();
+@@ -5972,6 +5988,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         cudaStreamSynchronize(m.cs);
+                         core::progress_at("reading the prompt (batched): layer", l, p0);
+                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
++                        if (on_prompt_routes) on_prompt_routes(l, ids_h, T * K);   // STRATA_ADAPT_SEED: the same download
+                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
+                             const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
+                             if (m.cpu_rows_n < cap) {
+@@ -8657,6 +8674,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+             return false;
+         }
+         core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
++        if (on_prompt_routes) on_prompt_routes(l, idsw, rows);   // STRATA_ADAPT_SEED: the super-chunk's ids, downloaded above
+         pt.fold();
+         ms_wait_a += ms_since(th0);
+         const auto th1 = Clock::now();
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 2543998f4..924f1b84e 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -40,6 +40,7 @@
+ #include "strata/core/nv_defaults.hpp"
+ #include "strata/core/watchdog_limits.hpp"
+ #include "strata/core/adapt_coverage_rules.hpp"
++#include "strata/core/adapt_rank.hpp"
+ #include "strata/core/low_vram_rules.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/batch_telemetry.hpp"
+@@ -718,7 +719,8 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
+     std::vector<Swap> kept;
+     kept.reserve(swaps.size());
+     for (const Swap& s : swaps) {
+-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
++        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.lout, s.out)) { kept.push_back(s); continue; }
++        if (s.lout != s.layer) continue;   // an exchange trades the RAM places of two experts of one layer
+         const int64_t q = (int64_t) staged.size();
+         if (q >= src.exchange_capacity()) continue;
+         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
+@@ -2363,6 +2365,25 @@ int adapt_fetch() {
+     return v;
+ }
+ 
++/// STRATA_ADAPT_SEED=1 (opt-in; serve, one GPU, serial windows): the routing of the prompt just read seeds the adaptive tier's
++/// counts and one round runs before the first decode window (adapt_rank.hpp seed_usage; STRATA_ADAPT_SEED_TOKENS / _KEEP / _TOP).
++bool adapt_seed() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_SEED"); return e != nullptr && std::atoi(e) != 0; }();
++    return v;
++}
++
++/// STRATA_ADAPT_ACROSS=1 (opt-in; serve, one GPU, the arena, every slot fits every layer's blob): one ranking over every layer.
++bool adapt_across() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_ACROSS"); return e != nullptr && std::atoi(e) != 0; }();
++    return v;
++}
++
++/// STRATA_ADAPT_SATBOOST=1 (opt-in; serve): after a round whose ranking had 2x --adapt-swaps swaps or more, the next may take 4x.
++bool adapt_satboost() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_SATBOOST"); return e != nullptr && std::atoi(e) != 0; }();
++    return v;
++}
++
+ /// ExpertDispatch::evict_sync where the tier does not wait for its copies; STRATA_ADAPT_EVICT_SYNC=0 turns it off.
+ bool adapt_evict_sync() {
+     static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_EVICT_SYNC"); return e == nullptr || std::atoi(e) != 0; }();
+@@ -15305,6 +15326,66 @@ int main(int argc, char** argv) {
+                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+             }
+         }
++        // STRATA_ADAPT_ACROSS / _SATBOOST / _SEED (opt-in, adapt_rank.hpp): unset, the tier ranks as before.  The start line
++        // says what stops one that was asked for.
++        const char* adapt_one_gpu_off = multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
++                                      : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
++        bool adapt_across_on = false;
++        if (adapt_across()) {
++            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : o.adapt_async ? "--adapt-async (its own choice)"
++                            : adapt_one_gpu_off != nullptr ? adapt_one_gpu_off
++                            : srcp != &arena_src ? "the experts are not in the arena"
++                            : o.expert_cache_per_layer ? "--expert-cache-per-layer gives each layer its own slots" : nullptr;
++            if (off == nullptr) {
++                const auto& lay = strata::kernels::cpu::expert_layout();
++                std::vector<uint64_t> blobs((size_t) g.n_layers), rooms((size_t) xcache.full_slots());
++                for (int64_t l = 0; l < g.n_layers; ++l) blobs[(size_t) l] = (uint64_t) lay.blob_bytes(l);
++                for (int64_t s = 0; s < xcache.full_slots(); ++s) rooms[(size_t) s] = xcache.slot_room((int32_t) s);
++                if (!strata::core::across_slots_fit(blobs, rooms))
++                    off = std::adjacent_find(blobs.begin(), blobs.end(), std::not_equal_to<uint64_t>()) != blobs.end()
++                              ? "the layers' expert blobs differ in size" : "a slot has no room for the layers' blob";
++            }
++            adapt_across_on = off == nullptr;
++            if (adapt_across_on)
++                std::fprintf(stderr, "strata serve: STRATA_ADAPT_ACROSS=1: the adaptive tier ranks every layer's misses against "
++                                     "every layer's residents (a missing expert counts from %.1f; each layer keeps one slot)\n",
++                             strata::core::kAdaptAcrossFloor);
++            else std::fprintf(stderr, "strata serve: STRATA_ADAPT_ACROSS=1 is off (%s): each layer is ranked on its own\n", off);
++        }
++        bool adapt_satboost_on = false;
++        strata::core::AdaptSatBoost adapt_sat;
++        // the resident RAM mode stages at most its exchange buffers' worth of exchanges a round: a boosted round stays within them
++        const size_t adapt_sat_room = src.complement_ready() ? (size_t) std::max<int64_t>(0, src.exchange_capacity())
++                                                             : strata::core::kSatMaxSwaps;
++        if (adapt_satboost()) {
++            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : o.adapt_async ? "--adapt-async (its own round size)"
++                            : nullptr;
++            adapt_satboost_on = off == nullptr;
++            if (adapt_satboost_on)
++                std::fprintf(stderr, "strata serve: STRATA_ADAPT_SATBOOST=1: a round after one whose ranking had %zu or more swaps "
++                                     "takes up to %zu\n", strata::core::kSatRatio * (size_t) o.adapt_swaps,
++                             strata::core::AdaptSatBoost{true}.cap((size_t) o.adapt_swaps, 0, adapt_sat_room));
++            else std::fprintf(stderr, "strata serve: STRATA_ADAPT_SATBOOST=1 is off (%s)\n", off);
++        }
++        bool adapt_seed_on = false;
++        strata::core::AdaptSeedParams adapt_seed_p;   // a value that is not a whole number keeps its default
++        if (const char* v = std::getenv("STRATA_ADAPT_SEED_TOKENS")) strata::core::strict::strtod(v, adapt_seed_p.tokens);
++        if (const char* v = std::getenv("STRATA_ADAPT_SEED_KEEP")) strata::core::strict::strtod(v, adapt_seed_p.keep);
++        if (const char* v = std::getenv("STRATA_ADAPT_SEED_TOP")) strata::core::strict::strtoll(v, adapt_seed_p.top);
++        adapt_seed_p = strata::core::adapt_seed_valid(adapt_seed_p);
++        if (adapt_seed()) {
++            const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : adapt_one_gpu_off != nullptr ? adapt_one_gpu_off
++                            : o.batch > 0 ? "--batch" : o.pipeline_windows > 0 ? "--pipeline-windows"
++                            : o.adapt_async ? "--adapt-async" : nullptr;
++            adapt_seed_on = off == nullptr;
++            if (adapt_seed_on)
++                std::fprintf(stderr, "strata serve: STRATA_ADAPT_SEED=1: the routing of each prompt's batched pieces seeds the "
++                                     "adaptive tier (as %.0f tokens, earlier counts x %.2f, at most %lld missing experts over all "
++                                     "layers) and one round runs before the first window; where the prompt path keeps the routed "
++                                     "ids on the GPU it reads them back (a sync per layer and chunk)\n",
++                             adapt_seed_p.tokens, adapt_seed_p.keep, (long long) adapt_seed_p.top);
++            else std::fprintf(stderr, "strata serve: STRATA_ADAPT_SEED=1 is off (%s)\n", off);
++        }
+         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
+         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
+         std::vector<double> heat;
+@@ -15562,45 +15643,37 @@ int main(int argc, char** argv) {
+             for (float& v : drive.d.usage) v *= o.adapt_decay;
+             return snap;
+         };
++        std::vector<uint8_t> adapt_fetched;   // a round's STRATA_ADAPT_FETCH=2 layers (its storage kept from round to round)
+         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
+         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+             if (!pending.empty()) return true;   // the previous swaps are still in flight
+             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
+-            struct Swap { float gain; int32_t layer, in, out; };
++            using Swap = strata::core::AdaptSwap;   // `out` is an expert of layer `lout` (STRATA_ADAPT_ACROSS: any layer)
+             std::vector<Swap> swaps;
+-            std::vector<std::pair<float, int32_t>> cand, vict;
+-            for (int64_t l = 0; l < g.n_layers; ++l) {
+-                // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
+-                // the admission's; the tier keeps the rest (no share there, or not pinned)
+-                const bool fetched = drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty() && drive.d.fetch_avail[(size_t) l];
+-                if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
+-                cand.clear();
+-                vict.clear();
+-                const float* u = usage_snap.data() + l * g.n_expert;
+-                const int32_t* r = host_res.data() + l * g.n_expert;
+-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+-                }
+-                if (cand.empty() || vict.empty()) continue;
+-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+-                const size_t nc = std::min(cand.size(), vict.size());
+-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+-                                  [](auto& a, auto& b) { return a.first < b.first; });
+-                for (size_t i = 0; i < nc; ++i) {
+-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+-                }
+-            }
+-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
++            // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
++            // the admission's; the tier keeps the rest (no share there, or not pinned)
++            strata::core::take_fetched_layers(drive.d.fetch_admit, drive.d.fetch_avail, host_res.data(), g.n_layers, g.n_expert,
++                                              adapt_fetched);
++            auto cand_ok = [&](int64_t l, int32_t e) {
++                return !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) &&
++                       !(!adapt_fetched.empty() && adapt_fetched[(size_t) l] && srcp->pinned(l, e));
++            };
++            auto vict_ok = [&](int64_t l, int32_t e) {
++                return pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0;
++            };
++            if (adapt_across_on)
++                strata::core::adapt_rank_across(usage_snap.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
++                                                cand_ok, vict_ok, swaps);
++            else
++                strata::core::adapt_rank_layers(usage_snap.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
++                                                cand_ok, vict_ok, swaps);
++            const size_t swap_cap = adapt_satboost_on ? adapt_sat.cap((size_t) o.adapt_swaps, swaps.size(), adapt_sat_room)
++                                                      : (size_t) o.adapt_swaps;
++            if (swaps.size() > swap_cap) swaps.resize(swap_cap);
+             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
+                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
+                 agate.landed.store(-1, std::memory_order_release);
+                 if (agate.hland != nullptr) *agate.hland = -1;
+-                agate.has.assign((size_t) g.n_layers, 0);
+-                agate.last = -1;
+-                for (const Swap& s : swaps) { agate.has[(size_t) s.layer] = 1; agate.last = std::max(agate.last, s.layer); }
+                 // the peer's marks of the previous round go too (its adapt below sets this round's, if it swaps anything)
+                 agate.peer_landed.store(-1, std::memory_order_release);
+                 agate.peer_has.assign((size_t) g.n_layers, 0);
+@@ -15616,6 +15689,11 @@ int main(int argc, char** argv) {
+                 return {&xcache, adapt_stream, -1};
+             };
+             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
++            if (aov) {   // the layers whose copies this round queues: the resident RAM mode's staging may have dropped some
++                agate.has.assign((size_t) g.n_layers, 0);
++                agate.last = -1;
++                for (const Swap& s : swaps) { agate.has[(size_t) s.layer] = 1; agate.last = std::max(agate.last, s.layer); }
++            }
+             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
+             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
+                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+@@ -15632,7 +15710,7 @@ int main(int argc, char** argv) {
+             std::vector<int32_t> fenced_slots;
+             if (adapt_fence && !swaps.empty()) {
+                 for (const Swap& s : swaps) {
+-                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
++                    const size_t out = (size_t) s.lout * g.n_expert + s.out;
+                     fenced_slots.push_back(host_res[out]);
+                     host_res[out] = strata::core::kNotResident;
+                 }
+@@ -15654,7 +15732,7 @@ int main(int argc, char** argv) {
+                     if (slow_us > 0)
+                         cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
+                 }
+-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
++                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.lout * g.n_expert + s.out;
+                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                 nib::guard_raw(s.layer, "the adaptive tier's copy in");
+@@ -15667,7 +15745,7 @@ int main(int argc, char** argv) {
+                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                     main_live = true;
+                     host_res[out] = strata::core::kNotResident;
+-                    srcp->prefetch(s.layer, s.out);
++                    srcp->prefetch(s.lout, s.out);
+                     pending.emplace_back((int32_t) in, slot);
+                     if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+                     continue;
+@@ -15683,7 +15761,7 @@ int main(int argc, char** argv) {
+                 if (gs) gs->adapt_live = true;
+                 else main_live = true;
+                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
++                srcp->prefetch(s.lout, s.out);   // a file-backed arena released its pages: read them back ahead
+                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                 if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
+                     (agate.hland != nullptr
+@@ -15700,7 +15778,7 @@ int main(int argc, char** argv) {
+                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
+             }
+             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
+-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
++                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.lout * g.n_expert + s.out));
+                 drive.d.res_dirty = true;
+             }
+             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
+@@ -16283,6 +16361,27 @@ int main(int argc, char** argv) {
+                     if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+             };
+         }
++        // STRATA_ADAPT_SEED: the request's prompt routing, counted while the batched prompt paths read it
++        strata::core::PromptRouteHist seed_hist;
++        const auto seed_routes = [&](int64_t l, const int32_t* ids, int64_t n) { seed_hist.add(l, ids, n, g.n_expert_used); };
++        if (adapt_seed_on) {
++            seed_hist.reset(g.n_layers, g.n_expert);
++            sp.on_prompt_routes = seed_routes;
++        }
++        // STRATA_ADAPT_ACROSS / _SATBOOST / _SEED shape the blocking tier's rounds.  While the session tries the asynchronous
++        // tier (its own choice and round size, adapt_async_default.hpp) they are off and the prompt path reads no ids for them.
++        const bool adapt_across_asked = adapt_across_on, adapt_satboost_asked = adapt_satboost_on, adapt_seed_asked = adapt_seed_on;
++        auto adapt_opts_blocking = [&](bool blocking) {
++            if (!adapt_across_asked && !adapt_satboost_asked && !adapt_seed_asked) return;
++            adapt_across_on = blocking && adapt_across_asked;
++            adapt_satboost_on = blocking && adapt_satboost_asked;
++            adapt_seed_on = blocking && adapt_seed_asked;
++            adapt_sat = {};
++            sp.on_prompt_routes = nullptr;
++            if (adapt_seed_on) sp.on_prompt_routes = seed_routes;
++            std::fprintf(stderr, "strata serve: STRATA_ADAPT_ACROSS / _SATBOOST / _SEED: %s\n",
++                         blocking ? "on again with the blocking tier" : "off while the asynchronous tier runs");
++        };
+         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
+         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
+@@ -19352,6 +19451,7 @@ int main(int argc, char** argv) {
+             const Clock::time_point r0 = Clock::now();
+             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
+             tr("r0");
++            if (adapt_seed_on) seed_hist.reset(g.n_layers, g.n_expert);
+             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
+             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
+             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
+@@ -21846,6 +21946,25 @@ int main(int argc, char** argv) {
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
+             tr("prompt done (slots refilled)");
++            // STRATA_ADAPT_SEED: the counts start from what this prompt's batched pieces routed, and one round moves its experts
++            // in before the first window (its copies land as any round's: the first window waits for them, or the overlap gates
++            // them).  The STRATA_ADAPT_FETCH=2 marks the prompt's own windows left are cleared, so every layer is the tier's in
++            // this round.  A stopped request (a STOP that came during the last part or the refill too) changes neither the
++            // counts nor the slots.
++            if (adapt_seed_on && !cancelled && !stop_req.load() && seed_hist.tokens() > 0) {
++                const size_t seeded = strata::core::seed_usage(drive.d.usage, seed_hist.hist, seed_hist.tokens(), host_res, adapt_seed_p);
++                const int64_t swaps_before = adapt_nswaps;
++                if (pending.empty()) {
++                    std::fill(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), (uint8_t) 0);
++                    if (!adapt(drive.d.usage)) {
++                        std::printf("ERR an adaptive refill failed\n");
++                        return 1;
++                    }
++                }
++                std::fprintf(stderr, "strata serve: STRATA_ADAPT_SEED: %lld prompt tokens seeded the adaptive tier (%zu missing "
++                                     "experts); the round before the first window swapped %lld\n",
++                             (long long) seed_hist.tokens(), seeded, (long long) (adapt_nswaps - swaps_before));
++            }
+             if (il_parts > 0)
+                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+                                      "them\n", (long long) il_parts + 1, il_ms);
+@@ -23388,12 +23507,14 @@ int main(int argc, char** argv) {
+                         std::fprintf(stderr, "strata serve: adaptive tier: the swaps held the windows up by %.1f%% (%.2f ms per "
+                                              "token): trying the asynchronous tier for a while\n",
+                                      100.0 * asw.wait_fraction(), asw.measure_ms_per_token());
++                        adapt_opts_blocking(false);
+                     } else if (act == strata::core::AdaptAsyncSelf::Action::ToBlocking) {
+                         adapt_quiesce();
+                         ajob.reset();
+                         std::fprintf(stderr, "strata serve: adaptive tier: the asynchronous tier was slower (%.2f against "
+                                              "%.2f ms per token): back to the blocking tier for this session\n",
+                                      asw.trial_ms_per_token(), asw.measure_ms_per_token());
++                        adapt_opts_blocking(true);
+                     } else if (was_trial && asw.kept()) {
+                         std::fprintf(stderr, "strata serve: adaptive tier: the asynchronous tier stays on (%.2f against %.2f ms "
+                                              "per token)\n", asw.trial_ms_per_token(), asw.measure_ms_per_token());
+@@ -24943,7 +25064,7 @@ int main(int argc, char** argv) {
+                 return true;   // the previous swaps are still in flight
+             }
+             if (trace_adapt) std::fprintf(stderr, "strata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
+-            struct Swap { float gain; int32_t layer, in, out; };
++            using Swap = strata::core::AdaptSwap;   // per layer: lout == layer
+             std::vector<Swap> swaps;
+             std::vector<std::pair<float, int32_t>> cand, vict;
+             for (int64_t l = 0; l < g.n_layers; ++l) {
+@@ -24966,7 +25087,7 @@ int main(int argc, char** argv) {
+                                   [](auto& a, auto& b) { return a.first < b.first; });
+                 for (size_t i = 0; i < nc; ++i) {
+                     if (cand[i].first < vict[i].first + 1.5f) break;
+-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
++                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
+                 }
+             }
+             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index ef6e99fd9..616d506af 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -128,6 +128,41 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_ADAPT_ACROSS",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 2377,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1283"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "serve, one GPU, the arena, no --adapt-async, peer or helper GPUs or --expert-cache-per-layer, every layer's blob the same size and every slot room for it (across_slots_fit, basalt's rule): one ranking over all layers that never takes a layer's last resident (basalt rank_swaps(across)); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_ADAPT_ALL_ON_GPUS",
+    "backends": [
+@@ -930,6 +965,181 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_ADAPT_SATBOOST",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 2383,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1284"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "serve, no --adapt-async: after a round whose ranking had 2x --adapt-swaps swaps or more, the next takes up to 4x (at most 1024 and, in the resident RAM mode, the exchange buffers; never below --adapt-swaps; basalt kSatBoost); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_ADAPT_SEED",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 2371,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1282"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "serve, one GPU, serial windows, the adaptive tier on, no --adapt-async: the routing of the prompt's batched pieces (not the windows' pieces, not a reused prefix) seeds the tier's counts (basalt seed_usage_from_prompt) and one round runs before the first window, not for a stopped request; the host-grouping prompt paths hand on the ids they download, the GPU-grouping one reads them back (a sync per layer and chunk); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_ADAPT_SEED_KEEP",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 15373,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "float",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1282"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "STRATA_ADAPT_SEED: what is left of each earlier count (default 0.3, 0..1; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_ADAPT_SEED_TOKENS",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 15372,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "float",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1282"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "STRATA_ADAPT_SEED: the prompt counts as this many decode tokens of routing (default 64, > 0 and <= 1e6; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_ADAPT_SEED_TOP",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 15374,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [
++    "docs/DETAILS.md:1282"
++   ],
++   "first_commit": null,
++   "first_date": null,
++   "since": null,
++   "last_commit": null,
++   "last_date": null,
++   "status": "opt-in",
++   "owner": "program",
++   "note": "STRATA_ADAPT_SEED: the experts not in VRAM that are seeded, over all layers together, most prompt entries first (default 32, >= 0; read whole by strict::strtoll, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_ADAPT_SIGNAL",
+    "backends": [
+-- 
+2.55.0
+

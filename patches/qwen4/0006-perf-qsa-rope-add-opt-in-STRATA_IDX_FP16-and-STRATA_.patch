@@ -1,0 +1,2110 @@
+From 1b60cbf78e59f7718e06b9ccf74277dc98074b01 Mon Sep 17 00:00:00 2001
+From: unixyo <247697626+unixyo@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 23:22:58 +0900
+Subject: [PATCH 6/7] perf(qsa,rope): add opt-in STRATA_IDX_FP16 and
+ STRATA_ROPE_TABLE_LAZY
+
+- STRATA_IDX_FP16=1 (opt-in, HIP only, default 0): store QSA pooled
+  indexer keys in FP16 while keeping FP32 accumulation and FP32 dead/tail
+  keys; saves 240 MiB at 384K (640 MiB at 1M) with 99.974% sparse cell
+  overlap and 128K PPL 6.4648->6.4630 (KL 0.0274). Handles FP32 dead ->
+  FP16 row conversion in conversation restore/copy, adds +32 snapshot
+  format bit and persistent spill fingerprint tag, and preserves bit-exact
+  default FP32 ISA across all 48 kernels (0/0 spill on all FP16 kernels).
+- STRATA_ROPE_TABLE_LAZY=1 (opt-in, default 0): skip allocating the RoPE
+  cos/sin table when native rope + native QSA indexer are active and MTP
+  is not loaded; saves 96 MiB at 384K (256 MiB at 1M), reflected in
+  multi-GPU sizing and guarded against null fallback dereference.
+- Register both settings in terminal/data/settings-register.json and
+  docs/SETTINGS.md; add FP16 tests in qsa_parity, batch_rows_parity,
+  conversation_snapshot_test, and conversation_validation_test.
+---
+ docs/SETTINGS.md                              |   4 +-
+ .../strata/core/conversation_snapshot.hpp     |   4 +
+ engine/include/strata/core/layer.hpp          |  14 +-
+ engine/include/strata/kernels/mrope.hpp       |   2 +
+ .../strata/kernels/native_qsa_indexer.hpp     |   3 +-
+ engine/include/strata/kernels/qsa.hpp         |  28 +-
+ engine/include/strata/kernels/qsa_select.hpp  |   5 +
+ engine/src/core/conversation_snapshot.cpp     |  10 +-
+ .../src/core/conversation_snapshot_test.cpp   |  87 +++++--
+ engine/src/core/conversation_state.cpp        |  36 ++-
+ .../src/core/conversation_validation_test.cpp |  53 +++-
+ engine/src/core/layer.cpp                     |  32 ++-
+ engine/src/kernels/batch_rows_parity.cpp      |  23 +-
+ engine/src/kernels/cuda/native_qsa_indexer.cu | 127 ++++++----
+ engine/src/kernels/cuda/native_rope.cu        |   2 +-
+ engine/src/kernels/cuda/qsa.cu                |  59 ++++-
+ engine/src/kernels/cuda/qsa_select.cu         | 218 +++++++++++-----
+ engine/src/kernels/cuda/rope.cu               |   5 +
+ engine/src/kernels/qsa_parity.cpp             | 239 ++++++++++++++++++
+ engine/src/prefill/prefill.cpp                |   9 +-
+ engine/src/program/generate.cpp               |  45 +++-
+ terminal/data/settings-register.json          |  56 ++++
+ 22 files changed, 886 insertions(+), 175 deletions(-)
+
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 5a6bf6158..4d32e150e 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
+ A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
+ puts it in the model's run configuration.
+ 
+-## Switches you can turn on (472)
++## Switches you can turn on (474)
+ 
+ Off unless you set them. The last column says where each one is described.
+ 
+@@ -125,6 +125,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+ | `STRATA_I8_MT` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+ | `STRATA_I8_WG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
++| `STRATA_IDX_FP16` | on / off | NVIDIA and AMD | - |
+ | `STRATA_INK_5060TI_MACRO_BF16` | text | NVIDIA and AMD | - |
+ | `STRATA_INK_5090_DRAFTPOL_EXACT` | number | NVIDIA | - |
+ | `STRATA_INK_ATTN_PROBE` | on / off | NVIDIA and AMD | - |
+@@ -432,6 +433,7 @@ Off unless you set them. The last column says where each one is described.
+ | `STRATA_RESIDENT_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+ | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
+ | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
++| `STRATA_ROPE_TABLE_LAZY` | on / off | NVIDIA and AMD | - |
+ | `STRATA_ROUTE_PER_TOKEN` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+ | `STRATA_ROUTE_PRIOR` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.0.md](release-notes-0.2.0.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+ | `STRATA_ROUTE_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+diff --git a/engine/include/strata/core/conversation_snapshot.hpp b/engine/include/strata/core/conversation_snapshot.hpp
+index a13b6975c..3cccf54dc 100644
+--- a/engine/include/strata/core/conversation_snapshot.hpp
++++ b/engine/include/strata/core/conversation_snapshot.hpp
+@@ -115,6 +115,10 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
+ // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.
+ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                                   const ModelGeometry& g, std::string& error, bool queued = false);
++/// The pooled row the restore and the copy above write for the spare key `dead` (g.idx_key_dim f32 values, host
++/// memory) in `state`'s key layout: its f32 bytes, or under STRATA_IDX_FP16 (state.idx_fp16) the fp16 bits the
++/// indexer writes there - half as many bytes, at row * size() in the pooled keys.
++std::vector<uint8_t> conversation_spare_row(const QsaState& state, const ModelGeometry& g, const void* dead);
+ 
+ struct ConversationView {
+     const std::vector<int32_t>& ids;
+diff --git a/engine/include/strata/core/layer.hpp b/engine/include/strata/core/layer.hpp
+index 77b8ff25f..134870ac9 100644
+--- a/engine/include/strata/core/layer.hpp
++++ b/engine/include/strata/core/layer.hpp
+@@ -257,12 +257,14 @@ struct QsaState {
+ 
+     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
+     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
+-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
++    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim); fp16 bits when idx_fp16
++    bool idx_fp16 = false;           ///< STRATA_IDX_FP16 (qsa.hpp's qsa_idx_fp16 when the state was initialized)
+     float* idx_pooled_allocation = nullptr;
+     size_t idx_pooled_allocation_bytes = 0;
+     int32_t* idx_block_pos = nullptr;
+ 
+-    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
++    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64; null when skipped
++                                     ///< (qsa_set_rope_table_lazy)
+     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+     float* sin_tab = nullptr;
+ 
+@@ -291,6 +293,14 @@ struct QsaState {
+ /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
+ /// instead of building a copy (the session builds it once, in the first QSA layer).
+ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
++/// STRATA_ROPE_TABLE_LAZY=1 (opt-in, set before sizing the session): the table above is left out - not sized, not
++/// built, null in every state - when nothing will read it: the native rope and indexer kernels on, which compute their
++/// angles, and no STRATA_ROPE_TABLE=1 (qsa_rope_table_skipped).  rope_neox_apply and indexer_key_append, its readers,
++/// refuse a null table.
++void qsa_set_rope_table_lazy(bool enabled);
++/// Whether a state that would build the table leaves it out now (decided from the switches above at each call; they
++/// are set once at startup, before the session is sized).
++bool qsa_rope_table_skipped();
+ /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
+ /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
+ /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
+diff --git a/engine/include/strata/kernels/mrope.hpp b/engine/include/strata/kernels/mrope.hpp
+index 18dbb6858..ceb5ac44c 100644
+--- a/engine/include/strata/kernels/mrope.hpp
++++ b/engine/include/strata/kernels/mrope.hpp
+@@ -44,6 +44,8 @@ void rope_table_release(const float* cos_tab);
+ /// The registered table when STRATA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
+ /// kernels compute the angle exactly as before).
+ RopeTab rope_table_for(const RopeScaling& scaling);
++/// STRATA_ROPE_TABLE=1, read once: the rope kernels read the registered table.
++bool rope_table_enabled();
+ 
+ #if defined(__CUDACC__) || defined(__HIPCC__)
+ /// ggml rope_multi, is_imrope, sections {11, 11, 10, 0}: sector = pair % 32; sector % 3 == 1 -> h (sector < 33),
+diff --git a/engine/include/strata/kernels/native_qsa_indexer.hpp b/engine/include/strata/kernels/native_qsa_indexer.hpp
+index be2ae65fc..3e793e304 100644
+--- a/engine/include/strata/kernels/native_qsa_indexer.hpp
++++ b/engine/include/strata/kernels/native_qsa_indexer.hpp
+@@ -13,7 +13,8 @@ bool native_qsa_indexer_enabled();
+ // Fixed single-sequence geometry: idx_dim=128, idx_block=4, n_rot=64.
+ // Uses the existing buffers: tail[3,128] stores half-rounded raw values expanded
+ // to F32; dead[128] is the repeated-cell0 spare key; pooled[max_cells/4+1,128]
+-// contains completed blocks followed by the spare; block_pos[1] changes only on
++// contains completed blocks followed by the spare (fp16 bits under qsa_idx_fp16,
++// qsa.hpp; the spans are checked for that size); block_pos[1] changes only on
+ // completion and records that block's first absolute position.
+ //
+ // relative_pos_device is a cell index, advancing 0..max_cells-1 (use kStepPos,
+diff --git a/engine/include/strata/kernels/qsa.hpp b/engine/include/strata/kernels/qsa.hpp
+index 8eb89e2c6..a06f3b0c4 100644
+--- a/engine/include/strata/kernels/qsa.hpp
++++ b/engine/include/strata/kernels/qsa.hpp
+@@ -83,6 +83,8 @@
+ // matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5 KiB/token over the 12 QSA
+ // layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  The plan's INT8 indexer key is a Phase 3
+ // optimisation and it has to be justified by a measured selection-flip rate against this baseline.
++// STRATA_IDX_FP16=1 (`qsa_idx_fp16`, below) is that measured exception, opt-in: an RX 6900 XT 128K prompt shared
++// 99.974% of the selected cells with this baseline (STRATA_IDX_FP16_CHECK, STRATA_SELECT_SIMT=0).
+ //
+ // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
+ #pragma once
+@@ -202,7 +204,8 @@ void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* pa
+ ///
+ ///   tail      (idx_block - 1, idx_dim) f32  the RAW tail: cells of the block being filled, slot = pos % idx_block
+ ///   dead      (idx_dim,) f32                the spare slot's key, = rms_norm(raw key of cell 0), CONSTANT
+-///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid
++///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid (fp16 bits
++///                                           under qsa_idx_fp16)
+ ///   block_pos (1,) i32                      scratch: the kernel writes the completed block's first-cell
+ ///                                           position here so the rotation can read it ON THE DEVICE
+ ///
+@@ -223,6 +226,29 @@ struct QsaIndexerBuffers {
+     int32_t* block_pos = nullptr;
+ };
+ 
++/// STRATA_IDX_FP16=1 (opt-in; generate.cpp sets it at startup): the pooled indexer keys - `pooled` above and
++/// QsaState::idx_pooled - hold fp16 BITS (f16_from_f32 of the f32 value the default stores, a uint16_t per key behind
++/// the same pointer): half the bytes.  `tail` and `dead` stay f32, and every scorer widens the keys exactly and
++/// accumulates in f32 in its usual order.  Set it before any QSA state is sized and never while one is alive: the
++/// sizes, the writers and the scorers all follow it.  Only HIP builds have the FP16-key scorers; elsewhere the setter
++/// keeps f32 and returns false.
++inline bool& qsa_idx_fp16_flag() {
++    static bool on = false;
++    return on;
++}
++inline bool qsa_idx_fp16() { return qsa_idx_fp16_flag(); }
++inline bool qsa_set_idx_fp16(bool on) {
++#if defined(STRATA_USE_HIP)
++    qsa_idx_fp16_flag() = on;
++#else
++    (void) on;
++    qsa_idx_fp16_flag() = false;
++#endif
++    return qsa_idx_fp16_flag();
++}
++/// Bytes of one stored pooled key: 2 in the FP16 layout, 4 otherwise.
++inline uint64_t qsa_idx_key_bytes(bool fp16) { return fp16 ? 2 : 4; }
++
+ /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
+ /// run the pooling if this cell COMPLETES a block.
+ ///
+diff --git a/engine/include/strata/kernels/qsa_select.hpp b/engine/include/strata/kernels/qsa_select.hpp
+index 0c360b24f..4a6fdbf9a 100644
+--- a/engine/include/strata/kernels/qsa_select.hpp
++++ b/engine/include/strata/kernels/qsa_select.hpp
+@@ -15,6 +15,11 @@
+ //                      a call of up to 16 queries runs it on a cluster of 8 CTAs per query: the same ids.
+ //
+ // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
++//
++// Under STRATA_IDX_FP16 (qsa.hpp) every `pooled` pointer below holds fp16 bits (`dead` stays f32).  The warp, multi,
++// rows, slots, slot-group and FP32 tiled (simt, simt2) scorers read them; the HIP thread and WMMA scorers and Turing's
++// halving one have no fp16-key path and are passed over for one of those (said once).  The CUDA-only scorers (tensor
++// core, dx, two-pass) are never reached: a CUDA build keeps f32 keys.
+ #pragma once
+ 
+ #include "strata/kernels/qsa.hpp"
+diff --git a/engine/src/core/conversation_snapshot.cpp b/engine/src/core/conversation_snapshot.cpp
+index 16fdad6f9..362a2b056 100644
+--- a/engine/src/core/conversation_snapshot.cpp
++++ b/engine/src/core/conversation_snapshot.cpp
+@@ -61,12 +61,15 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
+     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
+     // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
+-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
++    // STRATA_IDX_FP16 (qsa.hpp): pooled keys stored as fp16 bits are another format too (+32), so an image or a
++    // checkpoint never restores across the two key layouts in either direction.
++    const int idx16 = st.idx_fp16 ? 32 : 0;
++    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx16, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+     using conversation_detail::product;
+     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
+         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
++        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, strata::kernels::qsa_idx_key_bytes(st.idx_fp16)})) {
+         error = "conversation snapshot: K/V byte count overflow";
+         return false;
+     }
+@@ -443,7 +446,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
+     for (size_t i = 0; i < dst.size(); ++i) {
+         // Recopy the partial page and the indexer's moving spare row. Completed
+         // pages/rows strictly before the first rewritten token remain identical.
+-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
++        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim *
++                                                  strata::kernels::qsa_idx_key_bytes(st.idx_fp16) : 0)
+                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+         if (fast_host && i < 4) {
+diff --git a/engine/src/core/conversation_snapshot_test.cpp b/engine/src/core/conversation_snapshot_test.cpp
+index 0fa6f3373..b084c1d56 100644
+--- a/engine/src/core/conversation_snapshot_test.cpp
++++ b/engine/src/core/conversation_snapshot_test.cpp
+@@ -1,11 +1,13 @@
+ #include "strata/core/conversation_snapshot.hpp"
+ #include "strata/core/conversation_file.hpp"
++#include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+ #include <cuda_runtime.h>
+ 
+ #include <array>
+ #include <chrono>
+ #include <cstdio>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <functional>
+@@ -79,18 +81,20 @@ struct Fixture {
+             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
+         }
+     }
+-    Fixture(int fmt, int mode, bool single_host = false) {
++    // idx16: STRATA_IDX_FP16's layout, the pooled keys as fp16 bits (2 bytes a key)
++    Fixture(int fmt, int mode, bool single_host = false, bool idx16 = false) {
+         auto& st = state;
+-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
++        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3; st.idx_fp16 = idx16;
+         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
+         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
+         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
+         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
++        const size_t key = idx16 ? 2 : 4;
+         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
+-                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
++                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*key};
+         if (fmt==3)
+             sizes = {rows*per, rows*kv_q4_bytes_per_head((int)g.head_dim), rows*(g.head_dim/64)*2, 0,
+-                     (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
++                     (size_t)st.idx_pooled_rows*g.idx_key_dim*key};
+         std::array<void*,4> mapped{};
+         if (mode && single_host) {
+             size_t total=0;
+@@ -155,7 +159,7 @@ struct Fixture {
+     }
+     void fill_after(uint8_t salt, int64_t first_dirty) {
+         for (size_t i=0;i<sources.size();++i) {
+-            const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*4
++            const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*(state.idx_fp16 ? 2 : 4)
+                                          : (sizes[i]/size_t(state.max_cells))*size_t((first_dirty/4)*4);
+             if (sizes[i] > offset)
+                 cuda_check(cudaMemset(static_cast<uint8_t*>(sources[i])+offset, salt, sizes[i]-offset));
+@@ -166,6 +170,19 @@ struct Fixture {
+ bool equal(const ConversationKv& a,const ConversationKv& b) {
+     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
+ }
++// A real indexer keeps its spare pooled row (row `row`) as a copy of idx_dead: dead's fp16 bits in the FP16 key layout
++void put_spare(const QsaState& st, const ModelGeometry& g, size_t row) {
++    const size_t n = (size_t) g.idx_key_dim;
++    if (!st.idx_fp16) {
++        cuda_check(cudaMemcpy(st.idx_pooled+row*n,st.idx_dead,n*4,cudaMemcpyDeviceToDevice));
++        return;
++    }
++    std::vector<float> dead(n);
++    std::vector<uint16_t> bits(n);
++    cuda_check(cudaMemcpy(dead.data(),st.idx_dead,n*4,cudaMemcpyDeviceToHost));
++    for (size_t d=0;d<n;++d) bits[d]=f16_from_f32(dead[d]);
++    cuda_check(cudaMemcpy(reinterpret_cast<uint16_t*>(st.idx_pooled)+row*n,bits.data(),n*2,cudaMemcpyHostToDevice));
++}
+ 
+ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
+     Fixture main(fmt,1,true), draft(fmt,2,true);
+@@ -356,8 +373,8 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
+           "failure restoring B after exchange is fatal, not a fallback");
+ }
+ 
+-void full_session(int fmt, int mode, int experts) {
+-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
++void full_session(int fmt, int mode, int experts, bool idx16 = false) {
++    Fixture main(fmt,mode,false,idx16), draft(fmt==3?kKvInt8:fmt,2,false,idx16);
+     auto& g=main.g;
+     g.n_layers=4; g.n_expert=experts;
+     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
+@@ -381,9 +398,7 @@ void full_session(int fmt, int mode, int experts) {
+                  {ss.gdn_state,sizes.gdn},{ss.ple_hist,sizes.ple},{main.state.idx_tail,sizes.tail},
+                  {main.state.idx_dead,sizes.dead},{main.state.idx_block_pos,sizes.block_pos}})
+             cuda_check(cudaMemset(p,salt,n));
+-        // A real indexer maintains its spare pooled row as a copy of idx_dead.
+-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
+-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
++        put_spare(main.state,g,ids.size()/4);
+         cuda_check(cudaDeviceSynchronize());
+     };
+     fill(13);
+@@ -512,8 +527,7 @@ void full_session(int fmt, int mode, int experts) {
+         cuda_check(cudaMemset(ss.gdn_state,91,sizes.gdn));
+         ids.resize(70);
+         for (size_t i=65;i<ids.size();++i) ids[i]=int32_t(i+1);
+-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
+-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
++        put_spare(main.state,g,ids.size()/4);
+         SavedConversation fresh,incremental;
+         check(snap_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
+         size_t peak=0,reused=0;
+@@ -573,10 +587,29 @@ void full_session(int fmt, int mode, int experts) {
+         check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a stage's reuse");
+     }
+     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
++    // the checkpoint's 3 tokens put the spare in row 0; row 1 holds a completed block the restore must leave alone
++    const size_t row_bytes=(size_t)g.idx_key_dim*(idx16?2:4);
++    std::vector<uint8_t> next_before(row_bytes),next_after(row_bytes);
++    cuda_check(cudaMemcpy(next_before.data(),reinterpret_cast<const uint8_t*>(main.state.idx_pooled)+row_bytes,row_bytes,
++                          cudaMemcpyDeviceToHost));
+     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
+-    std::vector<uint8_t> spare(sizes.dead);
+-    cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));
+-    check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
++    std::vector<uint8_t> spare(row_bytes);
++    cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,row_bytes,cudaMemcpyDeviceToHost));
++    std::vector<uint8_t> want(a.checkpoints[0].dead.begin(),a.checkpoints[0].dead.begin()+(ptrdiff_t)sizes.dead);
++    if (idx16) {   // the saved f32 key, rounded to nearest even as the indexer stores it
++        std::vector<uint8_t> bits(row_bytes);
++        for (size_t d=0;d<(size_t)g.idx_key_dim;++d) {
++            float v;
++            std::memcpy(&v,want.data()+d*4,4);
++            const uint16_t h=f16_from_f32(v);
++            std::memcpy(bits.data()+d*2,&h,2);
++        }
++        want=bits;
++    }
++    check(spare==want,"checkpoint rebuilds spare row over a later completed block");
++    cuda_check(cudaMemcpy(next_after.data(),reinterpret_cast<const uint8_t*>(main.state.idx_pooled)+row_bytes,row_bytes,
++                          cudaMemcpyDeviceToHost));
++    check(next_after==next_before,"the spare row's write ends at the next row (no f32-sized overrun)");
+     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
+ }
+ }
+@@ -689,8 +722,32 @@ int main() {
+             for (const auto& lengths : std::array<std::array<size_t,2>,3>{{{65,65},{81,37},{37,81}}})
+                 full_swap(fmt,lengths[0],lengths[1]);
+ #endif
++    // STRATA_IDX_FP16: the same captures and restores over fp16-key layers, and an image never crosses the two key layouts
++    for (int fmt : {kKvF16,kKvInt8}) for (int mode : {0,1,2}) {
++        Fixture f(fmt,mode,false,true), f32(fmt,mode);
++        const bool index=mode!=2;
++        for (int64_t upto : {0,3,5,65,96}) {
++            std::string err;
++            f.fill(13); f32.fill(13);
++            cuda_check(cudaDeviceSynchronize());
++            ConversationKv a,b,restored,other;
++            check(conversation_kv_save(a,f.state,f.g,upto,index,err),"FP16 keys: save A");
++            check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"FP16 keys: size estimate equals payload");
++            check(a.pooled.size()==(size_t)(index && upto>0 ? upto/4+1 : 0)*(size_t)f.g.idx_key_dim*2,
++                  "FP16 keys: the pooled part holds 2 bytes a key");
++            f.fill(177);
++            check(conversation_kv_save(b,f.state,f.g,upto,index,err),"FP16 keys: save B");
++            check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"FP16 keys: restore A over B");
++            cuda_check(cudaDeviceSynchronize());
++            check(conversation_kv_save(restored,f.state,f.g,upto,index,err) && equal(a,restored),"FP16 keys: A/B/A byte-exact");
++            check(conversation_kv_save(other,f32.state,f32.g,upto,index,err),"f32 keys: save");
++            check(!conversation_kv_restore(other,f.state,f.g,upto,index,err),"an f32-key image into an FP16-key state rejected");
++            check(!conversation_kv_restore(a,f32.state,f32.g,upto,index,err),"an FP16-key image into an f32-key state rejected");
++        }
++    }
+     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
+         full_session(fmt,mode,experts);
+     for (int experts : {256,512}) full_session(3,0,experts);
++    for (int fmt : {kKvF16,kKvInt8}) for (int mode : {0,1}) full_session(fmt,mode,256,true);
+     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
+ }
+diff --git a/engine/src/core/conversation_state.cpp b/engine/src/core/conversation_state.cpp
+index 3714f2141..03574afd9 100644
+--- a/engine/src/core/conversation_state.cpp
++++ b/engine/src/core/conversation_state.cpp
+@@ -1,4 +1,5 @@
+ #include "strata/core/conversation_snapshot.hpp"
++#include "strata/kernels/f16_bits.hpp"
+ #include "conversation_checked.hpp"
+ #include "conversation_copy.hpp"
+ #include "conversation_trace.hpp"
+@@ -455,7 +456,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
+             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+         if (!c.ids.empty()) {
+             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
++            if (!st.idx_fp16) {
++                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
++            } else {
++                const std::vector<uint8_t> spare = conversation_spare_row(st, g, c.dead.data() + j * z.dead);
++                if (!copy(reinterpret_cast<uint8_t*>(st.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
++                    return false;
++            }
+         }
+     }
+     const size_t tokens = c.ids.size();
+@@ -464,6 +471,22 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
+     return sync(error);
+ }
+ 
++std::vector<uint8_t> conversation_spare_row(const QsaState& state, const ModelGeometry& g, const void* dead) {
++    const size_t n = (size_t) g.idx_key_dim;
++    std::vector<uint8_t> row(n * strata::kernels::qsa_idx_key_bytes(state.idx_fp16));
++    if (!state.idx_fp16) {
++        std::memcpy(row.data(), dead, row.size());
++        return row;
++    }
++    for (size_t d = 0; d < n; ++d) {
++        float v;
++        std::memcpy(&v, static_cast<const uint8_t*>(dead) + d * sizeof(float), sizeof(float));
++        const uint16_t h = strata::kernels::f16_from_f32(v);
++        std::memcpy(row.data() + d * sizeof(uint16_t), &h, sizeof(uint16_t));
++    }
++    return row;
++}
++
+ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                                   const ModelGeometry& g, std::string& error, bool queued) {
+     // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) without the host image, for two
+@@ -486,7 +509,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
+             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
+         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
++            if (a.idx_fp16 != b.idx_fp16) return fail(error, "direct copy between different indexer key layouts");
++            if (!b.idx_fp16) {
++                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
++            } else {   // the f32 key read back and rounded as the indexer rounds it (a plain copy would overrun the row)
++                std::vector<uint8_t> dead(zf.dead);
++                if (!copy(dead.data(), a.idx_dead, zf.dead, error)) return false;
++                const std::vector<uint8_t> spare = conversation_spare_row(b, g, dead.data());
++                if (!copy(reinterpret_cast<uint8_t*>(b.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
++                    return false;
++            }
+         }
+     }
+     const size_t tokens = ids.size();
+diff --git a/engine/src/core/conversation_validation_test.cpp b/engine/src/core/conversation_validation_test.cpp
+index 9770d02ac..230906b50 100644
+--- a/engine/src/core/conversation_validation_test.cpp
++++ b/engine/src/core/conversation_validation_test.cpp
+@@ -47,17 +47,18 @@ void check(bool ok, const char* label) {
+     ++checks;
+     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
+ }
++// STRATA_IDX_FP16: `idx16` holds the pooled keys as fp16 bits - 2 bytes a key, the snapshot format +32
+ struct Pools {
+     QsaState st;
+     std::array<std::vector<uint8_t>, 8> data;
+-    Pools(const ModelGeometry& g, int format) {
++    Pools(const ModelGeometry& g, int format, bool idx16 = false) {
+         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
+-        st.kv_int8 = format == 1; st.kv_q4 = format == 2;
++        st.kv_int8 = format == 1; st.kv_q4 = format == 2; st.idx_fp16 = idx16;
+         const size_t per = format == 2 ? strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                       : g.head_dim * (format == 1 ? 1 : 2);
+         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
+         data[2].resize(format == 1 ? 96 * g.n_head_kv * (g.head_dim / 64) * 2 : 0, 0xa5); data[3] = data[2];
+-        data[4].resize(26 * g.idx_key_dim * 4, 0xa5);
++        data[4].resize(26 * g.idx_key_dim * (idx16 ? 2 : 4), 0xa5);
+         data[5].resize(3 * g.idx_key_dim * 4, 0xa5);
+         data[6].resize(g.idx_key_dim * 4, 0xa5); data[7].resize(4, 0xa5);
+         if (format == 2) { st.k_q4 = data[0].data(); st.v_q4 = data[1].data(); }
+@@ -70,17 +71,17 @@ struct Pools {
+     }
+     ConversationKv image(const ModelGeometry& g, bool index) const {
+         ConversationKv k;
+-        k.format = qsa_kv_format(st); k.cells = 12; k.page_size = 4;
++        k.format = qsa_kv_format(st) + (st.idx_fp16 ? 32 : 0); k.cells = 12; k.page_size = 4;
+         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
+         k.pooled_rows = index ? 3 : 0;
+         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
+         k.k_scale.resize(data[2].size() / 8, 13); k.v_scale = k.k_scale;
+-        k.pooled.resize(k.pooled_rows * g.idx_key_dim * 4, 13);
++        k.pooled.resize(k.pooled_rows * g.idx_key_dim * (st.idx_fp16 ? 2 : 4), 13);
+         return k;
+     }
+ };
+ 
+-void fixture(int format, int experts, bool zero_qsa, bool ple) {
++void fixture(int format, int experts, bool zero_qsa, bool ple, bool idx16 = false) {
+     ModelGeometry g;
+     g.n_layers = zero_qsa ? 3 : 8; g.n_expert = experts;
+     g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+@@ -88,7 +89,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
+     std::string error;
+     ConversationStateSizes z;
+     check(conversation_state_sizes(g, z, error), "checked canonical/pruned/zero-QSA sizing");
+-    Pools first(g, format), last(g, format), draft(g, format);
++    Pools first(g, format, idx16), last(g, format, idx16), draft(g, format, idx16);
+     std::array<QsaState, 2> layers{first.st, last.st};
+     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
+     SessionState ss;
+@@ -147,6 +148,10 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
+     reject([](auto& s){s.live.tails.push_back(0);}, "tail size/zero-QSA mismatch rejected");
+     if (!zero_qsa) {
+         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
++        // STRATA_IDX_FP16: a layer saved in the other key layout is refused, whole or with only its format id changed
++        reject([&](auto& s){s.kv[1] = Pools(g, format, !idx16).image(g, true);},
++               idx16 ? "an f32-key layer refused by an FP16-key session" : "an FP16-key layer refused by an f32-key session");
++        reject([](auto& s){s.kv[1].format ^= 32;}, "a layer whose format id names the other key layout refused");
+         reject([](auto& s){s.live.dead.pop_back();}, "missing indexer spare key rejected");
+         reject([](auto& s){s.live.block_pos.pop_back();}, "missing indexer metadata rejected");
+         ss.qsa_states = nullptr;
+@@ -469,6 +474,38 @@ void swap_transfer_failure() {
+     fail_copy=0;
+ }
+ #endif
++
++// STRATA_IDX_FP16: an fp16-key layer's snapshot part is half the f32 one, and the pooled row a checkpoint restore writes
++// for the spare key is the key's fp16 bits - idx_key_dim * 2 bytes, so it ends where the next row begins (the f32 key's
++// idx_key_dim * 4 bytes copied there overwrote that row).  The expected bits are IEEE-754 binary16, round to nearest
++// even: normals, ties to even, the largest finite, the smallest normal and subnormal.
++void idx_fp16_rows() {
++    ModelGeometry g;
++    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
++    std::string error;
++    Pools f32(g, 1), f16(g, 1, true);
++    std::array<uint64_t, 5> p32{}, p16{};
++    check(conversation_kv_part_sizes(f32.st, g, 9, true, p32, error) && conversation_kv_part_sizes(f16.st, g, 9, true, p16, error),
++          "part sizes of both key layouts");
++    check(p32[4] == 3 * 8 * 4 && p16[4] == 3 * 8 * 2, "the FP16 pooled part holds 2 bytes a key (3 rows of 8)");
++    check(p16[0] == p32[0] && p16[1] == p32[1] && p16[2] == p32[2] && p16[3] == p32[3], "the K/V parts do not change");
++    std::array<uint64_t, 5> pd{};
++    check(conversation_kv_part_sizes(f16.st, g, 9, false, pd, error) && pd[4] == 0, "no index: no pooled part");
++    const float dead[8] = {1.0f, -2.0f, 0.5f, 65504.0f, 1.0f + 0x1p-11f, 1.0f + 0x3p-11f, 0x1p-14f, 0x1p-24f};
++    const uint16_t want[8] = {0x3C00, 0xC000, 0x3800, 0x7BFF, 0x3C00, 0x3C02, 0x0400, 0x0001};
++    const std::vector<uint8_t> row16 = conversation_spare_row(f16.st, g, dead);
++    check(row16.size() == 8 * 2, "the FP16 spare row is idx_key_dim * 2 bytes");
++    bool same = true;
++    for (size_t d = 0; d < 8; ++d) {
++        uint16_t h = 0;
++        std::memcpy(&h, row16.data() + d * 2, 2);
++        same = same && h == want[d];
++    }
++    check(same, "the FP16 spare row holds the round-to-nearest-even fp16 bits of dead");
++    const std::vector<uint8_t> row32 = conversation_spare_row(f32.st, g, dead);
++    check(row32.size() == sizeof dead && std::memcmp(row32.data(), dead, sizeof dead) == 0,
++          "the f32 spare row is dead's bytes unchanged");
++}
+ }
+ 
+ int main() {
+@@ -477,5 +514,7 @@ int main() {
+ #endif
+     for (int format : {0,1,2}) for (int experts : {256,512})
+         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
++    for (int format : {0,1,2}) for (bool zero_qsa : {false,true}) fixture(format,256,zero_qsa,true,true);
++    idx_fp16_rows();
+     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
+ }
+diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
+index b99760c13..c64a66228 100644
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -807,6 +807,19 @@ void kv_stream_start(const QsaState& st, void* stream) {
+ }
+ }  // namespace
+ 
++namespace {
++bool g_rope_lazy = false;   // STRATA_ROPE_TABLE_LAZY (qsa_set_rope_table_lazy)
++}  // namespace
++void qsa_set_rope_table_lazy(bool enabled) { g_rope_lazy = enabled; }
++bool qsa_rope_table_skipped() {
++#if defined(STRATA_GPU_METAL)
++    return false;
++#else
++    return g_rope_lazy && !strata::kernels::rope_table_enabled() && strata::kernels::native_rope_enabled() &&
++           strata::kernels::native_qsa_indexer_enabled();
++#endif
++}
++
+ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+     const QsaShapes s = qsa_shapes(g);
+     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+@@ -818,9 +831,11 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
+     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
+     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
+     n += (uint64_t) s.idx_dim * 4;                                             // dead
+-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
++    n += (uint64_t) p.pooled_rows * s.idx_dim *
++         strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16());   // pooled
+     n += 16;                                                                   // block_pos
+-    if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
++    if (with_rope && !qsa_rope_table_skipped())
++        n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;                     // cos + sin tables
+     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
+     n += (uint64_t) s.n_head * 4;                                              // pos_dev
+     return align_up16(n) + 256;
+@@ -918,14 +933,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
+     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+     st.idx_pooled_rows = p.pooled_rows;
++    st.idx_fp16 = strata::kernels::qsa_idx_fp16();
+     const uint64_t idx_pooled_begin = c.used;
+-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
++    st.idx_pooled = st.idx_fp16 ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
++                                : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+     st.idx_pooled_allocation = st.idx_pooled;
+     st.idx_pooled_allocation_bytes = (size_t) (c.used - idx_pooled_begin);
+     st.idx_block_pos = c.take<int32_t>(1);
++    const bool rope_skip = share_rope == nullptr && qsa_rope_table_skipped();
+     if (share_rope != nullptr) {
+         st.cos_tab = share_rope->cos_tab;
+         st.sin_tab = share_rope->sin_tab;
++    } else if (rope_skip) {
++        st.cos_tab = nullptr;
++        st.sin_tab = nullptr;
+     } else {
+         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+@@ -986,7 +1007,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
+     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
+     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
+     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
+-    if (share_rope == nullptr) {
++    if (share_rope == nullptr && !rope_skip) {
+         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
+         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
+                                           hc.data(), hs.data());
+@@ -1041,7 +1062,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+     if (st.kv_mode == 1) kv_stream_start(st, stream);
+     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
++    cudaMemsetAsync(st.idx_pooled, 0,
++                    (size_t) st.idx_pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(st.idx_fp16), cs);
+ }
+ 
+ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
+diff --git a/engine/src/kernels/batch_rows_parity.cpp b/engine/src/kernels/batch_rows_parity.cpp
+index 51a0554f0..a1c9c524a 100644
+--- a/engine/src/kernels/batch_rows_parity.cpp
++++ b/engine/src/kernels/batch_rows_parity.cpp
+@@ -49,7 +49,12 @@ void report(const char* what, bool same) {
+ }
+ 
+ // ---- 1. the block scores ----
+-void scores_case(int rows) {
++// f16: the keys in STRATA_IDX_FP16's layout (fp16 bits, HIP builds only; skipped where the setter keeps f32)
++void scores_case(int rows, bool f16 = false) {
++    if (f16 && !k::qsa_set_idx_fp16(true)) {
++        std::printf("  %-64s skipped (this build keeps f32 keys)\n", "qsa_block_scores_rows over fp16 keys");
++        return;
++    }
+     const k::QsaShapes s = k::qsa_real_shapes();
+     const int64_t max_blocks = 3000;
+     std::mt19937 rng(11 + rows);
+@@ -64,7 +69,13 @@ void scores_case(int rows) {
+         std::vector<float> p((size_t) max_blocks * s.idx_dim), d((size_t) s.idx_dim);
+         for (auto& x : p) x = nd(rng);
+         for (auto& x : d) x = nd(rng);
+-        pooled[r] = up(p);
++        if (f16) {
++            std::vector<uint16_t> hb(p.size());
++            for (size_t i = 0; i < p.size(); ++i) hb[i] = f2h(p[i]);
++            pooled[r] = reinterpret_cast<const float*>(up(hb));
++        } else {
++            pooled[r] = up(p);
++        }
+         dead[r] = up(d);
+         sr.pooled[r] = pooled[r];
+         sr.dead[r] = dead[r];
+@@ -89,8 +100,9 @@ void scores_case(int rows) {
+     ck(cudaDeviceSynchronize(), "sync");
+     const std::vector<float> a = down(d_rows, n), b = down(d_ref, n);
+     char name[96];
+-    std::snprintf(name, sizeof name, "qsa_block_scores_rows, %d rows (own keys each)", rows);
++    std::snprintf(name, sizeof name, "qsa_block_scores_rows, %d rows (own keys each)%s", rows, f16 ? ", fp16 keys" : "");
+     report(name, std::memcmp(a.data(), b.data(), n * 4) == 0);
++    k::qsa_set_idx_fp16(false);
+     // the window selects with one top-k launch over all rows (row-independent) where the per-row path ran one per row
+     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+     int32_t *i_rows = nullptr, *i_ref = nullptr;
+@@ -98,7 +110,7 @@ void scores_case(int rows) {
+     ck(cudaMalloc(&i_ref, (size_t) rows * cap * 4), "malloc");
+     ck(cudaMemset(i_rows, 0, (size_t) rows * cap * 4), "memset");
+     ck(cudaMemset(i_ref, 0, (size_t) rows * cap * 4), "memset");
+-    k::qsa_block_topk(d_ref, d_steps, rows, max_blocks, cap, s, i_rows, nullptr);
++    k::qsa_block_topk(d_rows, d_steps, rows, max_blocks, cap, s, i_rows, nullptr);
+     for (int r = 0; r < rows; ++r)
+         k::qsa_block_topk(d_ref + (size_t) r * max_blocks, d_steps + (size_t) r * k::kStepCount, 1, max_blocks, cap, s,
+                           i_ref + (size_t) r * cap, nullptr);
+@@ -109,7 +121,7 @@ void scores_case(int rows) {
+         const int64_t w = steps[(size_t) r * k::kStepCount + k::kStepWidth];
+         tsame = tsame && std::memcmp(ta.data() + (size_t) r * cap, tb.data() + (size_t) r * cap, (size_t) w * 4) == 0;
+     }
+-    std::snprintf(name, sizeof name, "qsa_block_topk over %d rows == one call per row", rows);
++    std::snprintf(name, sizeof name, "qsa_block_topk over %d rows == one call per row%s", rows, f16 ? ", fp16 keys" : "");
+     report(name, tsame);
+ }
+ 
+@@ -257,6 +269,7 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
+ int main() {
+     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
+     for (int r : {1, 2, 4, 8}) scores_case(r);
++    for (int r : {1, 2, 4, 8}) scores_case(r, true);
+     for (int r : {1, 3, 8}) {
+         attn_case(r, true);
+         attn_case(r, false);
+diff --git a/engine/src/kernels/cuda/native_qsa_indexer.cu b/engine/src/kernels/cuda/native_qsa_indexer.cu
+index 1ec1993e9..e1c8c5864 100644
+--- a/engine/src/kernels/cuda/native_qsa_indexer.cu
++++ b/engine/src/kernels/cuda/native_qsa_indexer.cu
+@@ -20,6 +20,7 @@
+ 
+ #include "strata/kernels/native_qsa_indexer.hpp"
+ #include "strata/core/geometry.hpp"
++#include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/mrope.hpp"
+ #include "strata/kernels/qsa_batch_check.hpp"
+ #include <cuda_runtime.h>
+@@ -30,6 +31,7 @@
+ #include <cstdint>
+ #include <limits>
+ #include <stdexcept>
++#include <type_traits>
+ 
+ namespace strata::kernels {
+ namespace {
+@@ -43,15 +45,19 @@ __device__ float warp_sum(float x) {
+         x += __shfl_xor_sync(0xffffffffu, x, offset);
+     return x;
+ }
++// The pooled key store: KT = float (the default) or uint16_t, STRATA_IDX_FP16's fp16 bits of the same f32 value
++// (qsa.hpp); `dead` and `tail` stay f32 in both.
++__device__ __forceinline__ void key_put(float* p, std::size_t i, float y) { p[i] = y; }
++__device__ __forceinline__ void key_put(uint16_t* p, std::size_t i, float y) { p[i] = f16_from_f32(y); }
+ // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
+ // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
+ // with it merely skipped at run time, the compiled default path changed its results).
+-template <bool TAB>
++template <bool TAB, typename KT>
+ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+                         int pos_stride, int n_steps,
+                         int pos_base, const float* __restrict__ gamma, float epsilon,
+                         float* __restrict__ tail, float* __restrict__ dead,
+-                        float* __restrict__ pooled, int32_t* __restrict__ block_pos,
++                        KT* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                         int max_cells, float theta_scale, float freq_scale, float corr_low,
+                         float corr_high, float ext_factor, float mscale,
+                         const int32_t* __restrict__ mtab, const RopeTab& rt) {
+@@ -107,9 +113,9 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
+                         const float a = values[pair], z = values[pair + ROT / 2];
+                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+                     }
+-                    pooled[std::size_t(b) * D + d] = y;
++                    key_put(pooled, std::size_t(b) * D + d, y);
+                     if (pos == 0) dead[d] = y;
+-                    else pooled[std::size_t(b + 1) * D + d] = dead[d];
++                    else key_put(pooled, std::size_t(b + 1) * D + d, dead[d]);
+                     if (d == 0 && pos != 0) *block_pos = rope_pos;
+                 }
+             }
+@@ -117,21 +123,21 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
+         if (n_steps > 1) __syncthreads();
+     }
+ }
+-template <bool TAB>
++template <bool TAB, typename KT>
+ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+                         int pos_stride, int n_steps,
+                         int pos_base, const float* __restrict__ gamma, float epsilon,
+                         float* __restrict__ tail, float* __restrict__ dead,
+-                        float* __restrict__ pooled, int32_t* __restrict__ block_pos,
++                        KT* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                         int max_cells, float theta_scale, float freq_scale, float corr_low,
+                         float corr_high, float ext_factor, float mscale,
+                         const int32_t* __restrict__ mtab, RopeTab rt) {
+-    append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
+-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
++    append_body<TAB, KT>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
++                         theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+ }
+ // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
+ // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
+-template <bool TAB>
++template <bool TAB, typename KT>
+ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
+                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
+                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
+@@ -142,9 +148,9 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
+         for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) tail[j] = L.tail_src[i][j];
+         __syncthreads();
+     }
+-    append_body<TAB>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
+-                     L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
+-                     ext_factor, mscale, mtab, rt);
++    append_body<TAB, KT>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon,
++                         tail, L.dead[i], reinterpret_cast<KT*>(L.pooled[i]), L.block_pos[i], max_cells, theta_scale,
++                         freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+ }
+ // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
+ // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
+@@ -183,9 +189,9 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d)
+     return square_sum;
+ }
+ // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
+-template <bool TAB>
++template <bool TAB, typename KT>
+ __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
+-                             float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
++                             float* __restrict__ dead, KT* __restrict__ pooled, float theta_scale,
+                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+                              const int32_t* __restrict__ mtab, RopeTab rt) {
+     const int d = threadIdx.x;
+@@ -206,13 +212,13 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
+     if (d >= D) return;
+     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                  mtab, true, rt);
+-    pooled[d] = y;
++    key_put(pooled, d, y);
+     dead[d] = y;
+ }
+-template <bool TAB>
++template <bool TAB, typename KT>
+ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
+-                              const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
++                              const float* __restrict__ dead, KT* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
+                               float corr_low, float corr_high, float ext_factor, float mscale,
+                               const int32_t* __restrict__ mtab, RopeTab rt) {
+@@ -237,10 +243,10 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t
+     __syncthreads();
+     if (d >= D) return;
+     const int rope_pos = pos_base + R * (int) b;
+-    pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+-                                                  ext_factor, mscale, mtab, false, rt);
++    key_put(pooled, std::size_t(b) * D + d, pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low,
++                                                              corr_high, ext_factor, mscale, mtab, false, rt));
+     if (b == last_block) {
+-        pooled[std::size_t(b + 1) * D + d] = dead[d];
++        key_put(pooled, std::size_t(b + 1) * D + d, dead[d]);
+         if (d == 0) *block_pos = rope_pos;
+     }
+ }
+@@ -277,23 +283,29 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
+         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+         rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
++    const bool f16 = qsa_idx_fp16();
+     const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
+-        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*4},{b.block_pos,4}};
++        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*qsa_idx_key_bytes(f16)},{b.block_pos,4}};
+     for (const auto& span : spans) validate(span);
+     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
+         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
+     const RopeTab rt = rope_table_for(scaling);
+-    if (rt.cos != nullptr)
+-        append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
+-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
+-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+-    else
+-        append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
+-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
+-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
++    auto launch = [&](auto* pooled) {
++        using KT = std::remove_pointer_t<decltype(pooled)>;
++        if (rt.cos != nullptr)
++            append<true, KT><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
++                b.tail,b.dead,pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
++                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
++        else
++            append<false, KT><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
++                b.tail,b.dead,pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
++                k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
++    };
++    if (f16) launch(reinterpret_cast<uint16_t*>(b.pooled));
++    else launch(b.pooled);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -308,11 +320,12 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
+         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+         rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
++    const bool f16 = qsa_idx_fp16();
+     for (int i = 0; i < n_layers; ++i) {   // the per-layer append's span checks, layer by layer
+         const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+         const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
+             {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
+-            {layers.pooled[i],std::size_t(max_cells/R+1)*D*4},{layers.block_pos[i],4}};
++            {layers.pooled[i],std::size_t(max_cells/R+1)*D*qsa_idx_key_bytes(f16)},{layers.block_pos[i],4}};
+         for (const auto& span : spans) validate(span);
+         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
+             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+@@ -321,14 +334,19 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
+     const RopeKernelArgs k = scaling.kernel_args(ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    if (rt.cos != nullptr)
+-        append_layers<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+-            pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+-            k.attn_factor, mrope_table(), rt);
+-    else
+-        append_layers<false><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+-            pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+-            k.attn_factor, mrope_table(), rt);
++    auto launch = [&](auto* tag) {
++        using KT = std::remove_pointer_t<decltype(tag)>;
++        if (rt.cos != nullptr)
++            append_layers<true, KT><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
++                pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
++                k.attn_factor, mrope_table(), rt);
++        else
++            append_layers<false, KT><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
++                pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
++                k.attn_factor, mrope_table(), rt);
++    };
++    if (f16) launch(static_cast<uint16_t*>(nullptr));
++    else launch(static_cast<float*>(nullptr));
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -358,23 +376,28 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     const int32_t* mtab = mrope_table();
+     const RopeTab rt = rope_table_for(scaling);
+-    if (p0 == 0) {
+-        if (rt.cos != nullptr)
+-            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+-                                                      fsf, cl, ch, ef, ms, mtab, rt);
+-        else
+-            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+-                                                       fsf, cl, ch, ef, ms, mtab, rt);
+-    }
+     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
+     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
+     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
+-    if (hi >= first && rt.cos != nullptr)
+-        append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+-    else if (hi >= first)
+-        append_blocks<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
++    auto launch = [&](auto* pooled) {
++        using KT = std::remove_pointer_t<decltype(pooled)>;
++        if (p0 == 0) {
++            if (rt.cos != nullptr)
++                append_first<true, KT><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, pooled, theta_scale,
++                                                              fsf, cl, ch, ef, ms, mtab, rt);
++            else
++                append_first<false, KT><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, pooled, theta_scale,
++                                                               fsf, cl, ch, ef, ms, mtab, rt);
++        }
++        if (hi >= first && rt.cos != nullptr)
++            append_blocks<true, KT><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
++                b.tail, b.dead, pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
++        else if (hi >= first)
++            append_blocks<false, KT><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
++                b.tail, b.dead, pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
++    };
++    if (qsa_idx_fp16()) launch(reinterpret_cast<uint16_t*>(b.pooled));
++    else launch(b.pooled);
+     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+diff --git a/engine/src/kernels/cuda/native_rope.cu b/engine/src/kernels/cuda/native_rope.cu
+index 000a3e1ac..73dbd396f 100644
+--- a/engine/src/kernels/cuda/native_rope.cu
++++ b/engine/src/kernels/cuda/native_rope.cu
+@@ -153,6 +153,7 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
+            a.orig_ctx == b.orig_ctx && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
+            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
+ }
++}  // namespace
+ // opt-in: STRATA_ROPE_TABLE=1 (the table's angles differ from the fast-math ones in the last bits, so outputs move)
+ bool rope_table_enabled() {
+     static const bool on = [] {
+@@ -161,7 +162,6 @@ bool rope_table_enabled() {
+     }();
+     return on;
+ }
+-}  // namespace
+ void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
+     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
+ }
+diff --git a/engine/src/kernels/cuda/qsa.cu b/engine/src/kernels/cuda/qsa.cu
+index a635e81e0..5fd527310 100644
+--- a/engine/src/kernels/cuda/qsa.cu
++++ b/engine/src/kernels/cuda/qsa.cu
+@@ -144,6 +144,20 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
+ 
+ // ================= 2. indexer_key_append =================
+ 
++// The pooled keys: KT = float (the default) or uint16_t, STRATA_IDX_FP16's fp16 bits of the same f32 value (qsa.hpp).
++// An fp16 row is completed and rotated in shared memory (after the idx_dim doubles of `s_mean`) and rounded once.
++__device__ __forceinline__ void key_put(float* p, size_t i, float y) { p[i] = y; }
++__device__ __forceinline__ void key_put(uint16_t* p, size_t i, float y) { p[i] = f16_from_f32(y); }
++__device__ __forceinline__ double key_get(const float* p, size_t i) { return (double) p[i]; }
++__device__ __forceinline__ double key_get(const uint16_t* p, size_t i) { return (double) h2f(p[i]); }
++__device__ __forceinline__ float* key_row(float* pooled, double*, size_t off) { return pooled + off; }
++__device__ __forceinline__ float* key_row(uint16_t*, double* s_after, size_t) { return reinterpret_cast<float*>(s_after); }
++__device__ __forceinline__ void key_row_store(float*, const float*, size_t, int) {}
++__device__ __forceinline__ void key_row_store(uint16_t* pooled, const float* row, size_t off, int d) {
++    __syncthreads();   // the rotation above wrote both elements of each pair
++    pooled[off + d] = f16_from_f32(row[d]);
++}
++
+ /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
+ /// dim, shared `mean` in double.
+ ///
+@@ -152,13 +166,14 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
+ /// `pos`, which forced `pos` to be a host scalar, which meant a captured graph would replay the first token's
+ /// position forever.  Doing it here reads the position from `pos_dev` like every other kernel, so the grid and
+ /// the arguments are the same for every token and the graph replays correctly.
++template <typename KT>
+ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
+                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
+                                           float* __restrict__ tail, float* __restrict__ dead,
+-                                          float* __restrict__ pooled, int32_t* __restrict__ block_pos,
++                                          KT* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
+                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
+-    extern __shared__ double s_mean[];   // idx_dim doubles
++    extern __shared__ double s_mean[];   // idx_dim doubles (KT = uint16_t: then the completed row's idx_dim floats)
+     const int d = threadIdx.x;
+     const int pos = (int) __ldg(pos_dev);
+     const int slot = pos % r;
+@@ -196,7 +211,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
+         // as this kernel once did, left `dead` and `pooled[0]` the only unscaled keys of a scaled cache.
+         if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
+         dead[d] = y;
+-        pooled[d] = y;
++        key_put(pooled, d, y);
+     }
+ 
+     if (slot != r - 1) return;
+@@ -217,9 +232,10 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
+     const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
+ 
+     const int b = pos / r;
+-    pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
++    float* row = key_row(pooled, s_mean + idx_dim, (size_t) b * idx_dim);
++    row[d] = (float) (m * inv * (double) w_k_norm[d]);
+     // The spare slot MOVES to b+1 and is rewritten with the same constant value.
+-    pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
++    key_put(pooled, (size_t) (b + 1) * idx_dim + d, dead[d]);
+     // The rotation position for this row, kept because a capture reader and the debug dumps want it.  It is the
+     // block's first cell's POSITION, `pos_base + b*r`, and NOT the cell index `b*r`.
+     if (d == 0) *block_pos = (int32_t) (pos_base + b * r);
+@@ -234,19 +250,20 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
+     // every shape and every magnitude), and it comes from `pos_base`, which is constant for a sequence.
+     const int half = n_rot / 2;
+     if (d < half) {
+-        float* row = pooled + (size_t) b * idx_dim;
+         const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
+         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
+         // what this project keeps finding written down wrong.
+         rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+     }
++    key_row_store(pooled, row, (size_t) b * idx_dim, d);
+ }
+ 
+ // ================= 3. qsa_index =================
+ 
+ /// One warp per indexer head, one block per pooled row; thread 0 sums the relu'd dots IN HEAD ORDER and maps
+ /// the row's score onto its cells.  The reference's Relu is PER HEAD, so the dots cannot be summed first.
+-__global__ void qsa_index_kernel(const float* __restrict__ pooled,
++template <typename KT>
++__global__ void qsa_index_kernel(const KT* __restrict__ pooled,
+                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
+                                  int idx_n_head, int idx_dim, long long r,
+                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
+@@ -266,7 +283,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
+ 
+     double acc = 0.0;
+     for (int d = lane; d < idx_dim; d += 32)
+-        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
++        acc = __dadd_rn(acc, __dmul_rn(key_get(pooled, (size_t) b * idx_dim + d),
+                                        (double) q_idx[(size_t) wid * idx_dim + d]));
+     for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+     if (lane == 0) s_dot[wid] = acc;
+@@ -613,8 +630,13 @@ void qsa_index_step(const float* pooled, const float* q_idx, const float* bias,
+     // THE GRID IS `max_blocks`, A CONSTANT - not this token's `n_bid + 1`.  The kernel returns for
+     // `b > n_bid`, so the surplus blocks cost a launch and nothing else.
+     const int threads = 32 * (int) s.idx_n_head;
+-    qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
+-        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
++    if (qsa_idx_fp16())
++        qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
++            reinterpret_cast<const uint16_t*>(pooled), q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step,
++            cell_scores);
++    else
++        qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
++            pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
+     check_launch("qsa_index");
+     if (stream == nullptr) check_sync("qsa_index");
+ }
+@@ -726,14 +748,23 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
+     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
+     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
+         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
++    if (cos_tab == nullptr || sin_tab == nullptr)
++        fail("indexer_key_append: no RoPE table (STRATA_ROPE_TABLE_LAZY=1 left it out: the native rope and QSA indexer "
++             "kernels were on when the session was sized); run without STRATA_ROPE_TABLE_LAZY");
+     const int threads = (int) s.idx_dim;
+-    const size_t smem = (size_t) s.idx_dim * sizeof(double);
++    const bool f16 = qsa_idx_fp16();
++    const size_t smem = (size_t) s.idx_dim * (sizeof(double) + (f16 ? sizeof(float) : 0));
+     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
+     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
+     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
+-    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
+-        raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
+-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
++    if (f16)
++        indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
++            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, reinterpret_cast<uint16_t*>(b.pooled),
++            b.block_pos, (int) s.idx_dim, (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
++    else
++        indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
++            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
++            (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+     check_launch("indexer_key_append");
+     if (stream == nullptr) check_sync("indexer_key_append");
+ }
+diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
+index 90ec16be0..3eb1b2112 100644
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -10,6 +10,7 @@
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/amd_community.hpp"
+ 
++#include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ 
+ #include <atomic>
+@@ -17,6 +18,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <type_traits>
+ 
+ namespace strata::kernels {
+ namespace {
+@@ -34,7 +36,42 @@ __device__ __forceinline__ uint32_t order_key(float s) {
+     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+ }
+ 
+-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled,
++// STRATA_IDX_FP16 (qsa.hpp): the pooled keys as fp16 bits.  The scorers take the key type KT: float reads them as
++// always; uint16_t widens four keys exactly to the float4 the f32 layout holds, so every product and sum after the load
++// is the same arithmetic in the same order.  `dead` is f32 in both layouts.
++__device__ __forceinline__ float4 key_widen(const uint2 u) {
++    return make_float4(__half2float(__ushort_as_half((unsigned short) (u.x & 0xffffu))),
++                       __half2float(__ushort_as_half((unsigned short) (u.x >> 16))),
++                       __half2float(__ushort_as_half((unsigned short) (u.y & 0xffffu))),
++                       __half2float(__ushort_as_half((unsigned short) (u.y >> 16))));
++}
++// An lvalue, as the f32 load it stands for: the multi kernel's `?:` over keys selects addresses, and a value there
++// changes the f32 kernels' code (no scratch copy, other loads), though not their arithmetic.
++__device__ __forceinline__ const float4& key4(const float* p) { return *reinterpret_cast<const float4*>(p); }
++__device__ __forceinline__ float4 key4(const uint16_t* p) { return key_widen(*reinterpret_cast<const uint2*>(p)); }
++// The raw loads a scorer keeps in registers while it computes (simt2's next K chunk), widened when they are stored.
++template <typename KT> struct KeyRaw;
++template <> struct KeyRaw<float> {
++    using T = float4;
++    static __device__ __forceinline__ T zero() { return make_float4(0.f, 0.f, 0.f, 0.f); }
++    static __device__ __forceinline__ T load(const float* p) { return *reinterpret_cast<const float4*>(p); }
++    static __device__ __forceinline__ float4 wide(const T& v) { return v; }
++};
++template <> struct KeyRaw<uint16_t> {
++    using T = uint2;
++    static __device__ __forceinline__ T zero() { return make_uint2(0u, 0u); }
++    static __device__ __forceinline__ T load(const uint16_t* p) { return *reinterpret_cast<const uint2*>(p); }
++    static __device__ __forceinline__ float4 wide(const T& v) { return key_widen(v); }
++};
++// A scorer with no fp16-key path is passed over under STRATA_IDX_FP16 for one that has one; said once per scorer.
++void idx_fp16_pass_over(std::atomic<bool>& said, const char* which) {
++    if (!said.exchange(true))
++        std::fprintf(stderr, "qsa select: STRATA_IDX_FP16=1: the %s scorer has no FP16-key path; another scorer runs "
++                             "instead\n", which);
++}
++
++template <typename KT>
++__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const KT* __restrict__ pooled,
+                                                                         const float* __restrict__ dead,
+                                                                         const float* __restrict__ q_idx,
+                                                                         const int32_t* __restrict__ steps,
+@@ -45,8 +82,14 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
+     const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+     if (b > n_bid || b >= max_blocks) return;
+     const int lane = threadIdx.x & 31;
+-    const float* key = (b == n_bid) ? dead : pooled + b * IDX_DIM;
+-    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
++    // the tail block n_bid scores `dead`.  The f32 lines are the original text: a helper here reorders the f32 code.
++    float4 k4;
++    if constexpr (std::is_same_v<KT, float>) {
++        const float* key = (b == n_bid) ? dead : pooled + b * IDX_DIM;
++        k4 = *reinterpret_cast<const float4*>(key + lane * 4);
++    } else {
++        k4 = b == n_bid ? *reinterpret_cast<const float4*>(dead + lane * 4) : key4(pooled + b * IDX_DIM + lane * 4);
++    }
+     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+     float score = 0.0f;
+ #pragma unroll
+@@ -517,8 +560,8 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
+ // over the heads, so every tiling gives the same bytes (an RX 6900 XT, qsa_select_bench at 32K and 128K, 14 tilings,
+ // also with 60 and 72 of its 80 CUs: all byte-identical).  CUDA keeps the tiling it was written with (32/64/32/4);
+ // gfx103x runs 32/128/16/8, 15% faster there at 128K (0.695 -> 0.587 ms per 256 queries).
+-template <int QT, int NB, int KC, int TN>
+-__global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __restrict__ pooled,
++template <int QT, int NB, int KC, int TN, typename KT = float>
++__global__ void __launch_bounds__(256) block_scores_simt_kernel(const KT* __restrict__ pooled,
+                                                                 const float* __restrict__ q_idx,
+                                                                 const int32_t* __restrict__ steps, int64_t nq,
+                                                                 int64_t max_blocks, int64_t reach,
+@@ -544,7 +587,7 @@ __global__ void __launch_bounds__(256) block_scores_simt_kernel(const float* __r
+         for (int idx = tid; idx < NB * (KC / 4); idx += 256) {   // the pooled keys: NB x KC/4 float4
+             const int c = idx / (KC / 4), k4 = idx % (KC / 4);
+             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+-            if (b0 + c < reach) v = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
++            if (b0 + c < reach) v = key4(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
+             Ks[k4 * 4 + 0][c] = v.x; Ks[k4 * 4 + 1][c] = v.y; Ks[k4 * 4 + 2][c] = v.z; Ks[k4 * 4 + 3][c] = v.w;
+         }
+         __syncthreads();
+@@ -590,8 +633,13 @@ static bool block_scores_simt(const float* pooled, const float* dead, const floa
+     const int64_t qt = 32, nb = rdna2_tiles ? 128 : 64;
+     const dim3 grid((unsigned) ((reach + nb - 1) / nb), (unsigned) ((nq + qt - 1) / qt));
+     if (grid.y > 65535) return false;
+-    if (rdna2_tiles)
++    const uint16_t* pooled16 = reinterpret_cast<const uint16_t*>(pooled);
++    if (rdna2_tiles && qsa_idx_fp16())
++        block_scores_simt_kernel<32, 128, 16, 8, uint16_t><<<grid, 256, 0, stream>>>(pooled16, q_idx, steps, nq, max_blocks, reach, scores);
++    else if (rdna2_tiles)
+         block_scores_simt_kernel<32, 128, 16, 8><<<grid, 256, 0, stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
++    else if (qsa_idx_fp16())
++        block_scores_simt_kernel<32, 64, 32, 4, uint16_t><<<grid, 256, 0, stream>>>(pooled16, q_idx, steps, nq, max_blocks, reach, scores);
+     else
+         block_scores_simt_kernel<32, 64, 32, 4><<<grid, 256, 0, stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, stream>>>(dead, q_idx, steps, max_blocks, scores);
+@@ -605,8 +653,8 @@ static bool block_scores_simt(const float* pooled, const float* dead, const floa
+ // k = 0..127 from 0, and the relu sum over the heads in the same order: the same bits as block_scores_simt_kernel.
+ // STRATA_SELECT_SIMT=2.
+ constexpr int S2_KC = 32;
+-template <int QT, int NB>
+-__global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float* __restrict__ pooled,
++template <int QT, int NB, typename KT = float>
++__global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const KT* __restrict__ pooled,
+                                                                     const float* __restrict__ q_idx,
+                                                                     const int32_t* __restrict__ steps, int64_t nq,
+                                                                     int64_t max_blocks, int64_t reach,
+@@ -625,7 +673,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
+     for (int i = 0; i < RI; ++i)
+ #pragma unroll
+         for (int j = 0; j < CJ; ++j) acc[i][j] = 0.0f;
+-    float4 qv[QL], kv[KL];
++    float4 qv[QL];
++    typename KeyRaw<KT>::T kv[KL];
+     auto load = [&](int kc) {
+ #pragma unroll
+         for (int i = 0; i < QL; ++i) {
+@@ -637,8 +686,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
+ #pragma unroll
+         for (int i = 0; i < KL; ++i) {
+             const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
+-            kv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+-            if (b0 + c < reach) kv[i] = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
++            kv[i] = KeyRaw<KT>::zero();
++            if (b0 + c < reach) kv[i] = KeyRaw<KT>::load(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
+         }
+     };
+     load(0);
+@@ -652,7 +701,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
+ #pragma unroll
+         for (int i = 0; i < KL; ++i) {
+             const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
+-            Ks[k4 * 4 + 0][c] = kv[i].x; Ks[k4 * 4 + 1][c] = kv[i].y; Ks[k4 * 4 + 2][c] = kv[i].z; Ks[k4 * 4 + 3][c] = kv[i].w;
++            const float4 kw = KeyRaw<KT>::wide(kv[i]);
++            Ks[k4 * 4 + 0][c] = kw.x; Ks[k4 * 4 + 1][c] = kw.y; Ks[k4 * 4 + 2][c] = kw.z; Ks[k4 * 4 + 3][c] = kw.w;
+         }
+         __syncthreads();
+         if (kc + S2_KC < IDX_DIM) load(kc + S2_KC);   // in flight during this chunk's products
+@@ -977,7 +1027,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
+ // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
+ // window, the uncaptured decode, and prefill's pooled16 call.
+ constexpr int MQ = 8;
+-__device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
++template <typename KT>
++__device__ __forceinline__ void block_scores_multi_body(const KT* __restrict__ pooled,
+                                                         const float* __restrict__ dead,
+                                                         const float* __restrict__ q_idx,
+                                                         const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+@@ -1007,14 +1058,14 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
+     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
+         const bool own = srow.n > 0;
+-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
++        const float4 kp = own ? float4{} : key4(pooled + b * IDX_DIM + lane * 4);
+         const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+         for (int qi = 0; qi < nq; ++qi) {
+             const int64_t n_bid = s_nbid[qi];
+             if (b > n_bid) continue;
+             const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
+                             : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
+-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
++                                           : key4(reinterpret_cast<const KT*>(srow.pooled[qi]) + b * IDX_DIM + lane * 4);
+             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+             float score = 0.0f;
+ #pragma unroll
+@@ -1033,13 +1084,14 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
+     }
+ }
+ 
+-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const float* __restrict__ pooled,
++template <typename KT>
++__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const KT* __restrict__ pooled,
+                                                                               const float* __restrict__ dead,
+                                                                               const float* __restrict__ q_idx,
+                                                                               const int32_t* __restrict__ steps, int nq,
+                                                                               int64_t max_blocks, float* __restrict__ out,
+                                                                               bool early_exit, QsaScoreRows srow = {}) {
+-    block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
++    block_scores_multi_body<KT>(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+ }
+ 
+ // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
+@@ -1048,6 +1100,7 @@ struct ScoreSlotKeys {
+     const float* pooled[MQ];
+     const float* dead[MQ];
+ };
++template <typename KT>
+ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(ScoreSlotKeys keys,
+                                                                               const float* __restrict__ q_idx,
+                                                                               const int32_t* __restrict__ steps,
+@@ -1060,7 +1113,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
+ #pragma unroll
+     for (unsigned i = 1; i < MQ; ++i)
+         if (z == i) { pooled = keys.pooled[i]; dead = keys.dead[i]; }
+-    block_scores_multi_body(pooled, dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
++    block_scores_multi_body<KT>(reinterpret_cast<const KT*>(pooled), dead, q_idx + (size_t) z * IDX_HEADS * IDX_DIM,
+                             steps + (size_t) z * kStepCount, 1, max_blocks, out + (size_t) z * max_blocks, early_exit,
+                             QsaScoreRows{});
+ }
+@@ -1075,8 +1128,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
+ // to lane 0 in head order (three more).  Every sum adds the same two operands as block_scores_kernel's warp_sum at the
+ // same level (float add commutes), the dot expression is the same text in the same file, the relu-and-add runs over the
+ // heads in the same order: the same score bits.  The tail block and the +1e9 are as in the multi kernel.
+-template <int NQ>
+-__device__ __forceinline__ void block_scores_rows_body(const float* __restrict__ pooled,
++template <int NQ, typename KT>
++__device__ __forceinline__ void block_scores_rows_body(const KT* __restrict__ pooled,
+                                                        const float* __restrict__ dead,
+                                                        const float* __restrict__ q_idx,
+                                                        const int32_t* __restrict__ steps, int nq,
+@@ -1102,7 +1155,7 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
+     const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
+     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+-        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
++        const float4 kp = key4(pooled + b * IDX_DIM + lane * 4);
+ #pragma unroll
+         for (int qi = 0; qi < NQ; ++qi) {
+             if (qi >= nq) break;
+@@ -1141,18 +1194,18 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
+     }
+ }
+ 
+-template <int NQ>
+-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const float* __restrict__ pooled,
++template <int NQ, typename KT = float>
++__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const KT* __restrict__ pooled,
+                                                                              const float* __restrict__ dead,
+                                                                              const float* __restrict__ q_idx,
+                                                                              const int32_t* __restrict__ steps, int nq,
+                                                                              int64_t max_blocks, float* __restrict__ out) {
+-    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
++    block_scores_rows_body<NQ, KT>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+ }
+ 
+ // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
+ // keys once across all ntok[g] contiguous draft rows with the exact QSAROWS reduce-scatter arithmetic (bitwise).
+-template <int MAX_NQ>
++template <int MAX_NQ, typename KT = float>
+ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_kernel(
+     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+     float* __restrict__ out) {
+@@ -1170,12 +1223,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_row
+             ntok = groups.ntok[i];
+         }
+     }
+-    block_scores_rows_body<MAX_NQ>(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
++    block_scores_rows_body<MAX_NQ, KT>(reinterpret_cast<const KT*>(pooled), dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+                                    steps + (size_t) first * kStepCount, ntok, max_blocks,
+                                    out + (size_t) first * max_blocks);
+ }
+ 
+ // Slot-grouped fallback for groups with 5..MQ rows or STRATA_QSA_ROWS=0: same bitwise block_scores_multi_body.
++template <typename KT>
+ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_multi_kernel(
+     QsaScoreGroups groups, const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+     float* __restrict__ out, bool early_exit) {
+@@ -1193,9 +1247,9 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_mul
+             ntok = groups.ntok[i];
+         }
+     }
+-    block_scores_multi_body(pooled, dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
+-                            steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
+-                            early_exit, QsaScoreRows{});
++    block_scores_multi_body<KT>(reinterpret_cast<const KT*>(pooled), dead, q_idx + (size_t) first * IDX_HEADS * IDX_DIM,
++                                steps + (size_t) first * kStepCount, ntok, max_blocks, out + (size_t) first * max_blocks,
++                                early_exit, QsaScoreRows{});
+ }
+ 
+ #if defined(__HIPCC__)
+@@ -2009,8 +2063,12 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
+         keys.pooled[z] = pooled[z];
+         keys.dead[z] = dead[z];
+     }
+-    block_scores_slots_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+-        keys, q_idx, steps, max_blocks, scores, scores_early_exit());
++    if (qsa_idx_fp16())
++        block_scores_slots_kernel<uint16_t><<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
++            keys, q_idx, steps, max_blocks, scores, scores_early_exit());
++    else
++        block_scores_slots_kernel<float><<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
++            keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slots: %s\n", cudaGetErrorString(e)); std::exit(1); }
+     return true;
+@@ -2035,19 +2093,24 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
+     }();
+     const dim3 grid(256u, (unsigned) groups.ng);
+     const cudaStream_t st = (cudaStream_t) stream;
+-    if (rows_env && max_ntok <= 4) {
+-        if (max_ntok == 1)
+-            block_scores_slot_groups_rows_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+-        else if (max_ntok == 2)
+-            block_scores_slot_groups_rows_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+-        else if (max_ntok == 3)
+-            block_scores_slot_groups_rows_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+-        else
+-            block_scores_slot_groups_rows_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
+-    } else {
+-        block_scores_slot_groups_multi_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
+-                                                                                 scores, scores_early_exit());
+-    }
++    auto launch = [&](auto* tag) {
++        using KT = std::remove_pointer_t<decltype(tag)>;
++        if (rows_env && max_ntok <= 4) {
++            if (max_ntok == 1)
++                block_scores_slot_groups_rows_kernel<1, KT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
++            else if (max_ntok == 2)
++                block_scores_slot_groups_rows_kernel<2, KT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
++            else if (max_ntok == 3)
++                block_scores_slot_groups_rows_kernel<3, KT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
++            else
++                block_scores_slot_groups_rows_kernel<4, KT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks, scores);
++        } else {
++            block_scores_slot_groups_multi_kernel<KT><<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
++                                                                                         scores, scores_early_exit());
++        }
++    };
++    if (qsa_idx_fp16()) launch(static_cast<uint16_t*>(nullptr));
++    else launch(static_cast<float*>(nullptr));
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slot_groups: %s\n", cudaGetErrorString(e)); std::exit(1); }
+     return true;
+@@ -2199,12 +2262,16 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
+         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
+         std::exit(1);
+     }
++    const bool f16 = qsa_idx_fp16();
++    const uint16_t* pooled16 = reinterpret_cast<const uint16_t*>(pooled);
+     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
+     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
+         static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
+-        if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
++        static std::atomic<bool> halve_said{false};
++        if (scores_halve_on() && f16) idx_fp16_pass_over(halve_said, "halving (STRATA_SCORES_HALVE)");   // the multi kernel: the same bits
++        else if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
+             const cudaStream_t st = (cudaStream_t) stream;
+             if (nq <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+             else if (nq <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+@@ -2223,8 +2290,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
+             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
+             return;
+         }
+-        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
+-                                                                                     max_blocks, scores, scores_early_exit());
++        if (f16)
++            block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled16, dead, q_idx, steps, (int) nq,
++                                                                                         max_blocks, scores, scores_early_exit());
++        else
++            block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
++                                                                                         max_blocks, scores, scores_early_exit());
+         const cudaError_t e = cudaGetLastError();
+         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
+         return;
+@@ -2237,8 +2308,11 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
+         return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
+     }();
+     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
+-    if (thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
+-        (scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
++    const bool thread_run = thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
++                            (scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1));
++    static std::atomic<bool> thread_said{false};
++    if (thread_run && f16) idx_fp16_pass_over(thread_said, "four-lanes-per-query (STRATA_SCORES_THREAD)");   // the warp kernel below: the same bits
++    if (thread_run && !f16) {
+         static thread_local bool logged = false;
+         if (!logged && (thread_env == -1 || std::getenv("STRATA_SCORES_THREAD_TRACE"))) {
+             std::fprintf(stderr, "qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=%lld active_blocks=%lld "
+@@ -2272,8 +2346,12 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
+     }
+ #endif
+     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
+-    block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, max_blocks,
+-                                                                              scores);
++    if (f16)
++        block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled16, dead, q_idx, steps, max_blocks,
++                                                                                  scores);
++    else
++        block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, max_blocks,
++                                                                                  scores);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
+ }
+@@ -2284,10 +2362,15 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float*
+     if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+     cudaStream_t st = (cudaStream_t) stream;
+     const int n = (int) nq;
+-    if (n == 1) block_scores_rows_kernel<1><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+-    else if (n == 2) block_scores_rows_kernel<2><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+-    else if (n == 3) block_scores_rows_kernel<3><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+-    else block_scores_rows_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
++    auto launch = [&](auto* keys) {
++        using KT = std::remove_const_t<std::remove_pointer_t<decltype(keys)>>;
++        if (n == 1) block_scores_rows_kernel<1, KT><<<256, SCORE_WARPS * 32, 0, st>>>(keys, dead, q_idx, steps, n, max_blocks, scores);
++        else if (n == 2) block_scores_rows_kernel<2, KT><<<256, SCORE_WARPS * 32, 0, st>>>(keys, dead, q_idx, steps, n, max_blocks, scores);
++        else if (n == 3) block_scores_rows_kernel<3, KT><<<256, SCORE_WARPS * 32, 0, st>>>(keys, dead, q_idx, steps, n, max_blocks, scores);
++        else block_scores_rows_kernel<4, KT><<<256, SCORE_WARPS * 32, 0, st>>>(keys, dead, q_idx, steps, n, max_blocks, scores);
++    };
++    if (qsa_idx_fp16()) launch(reinterpret_cast<const uint16_t*>(pooled));
++    else launch(pooled);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
+     return true;
+@@ -2301,8 +2384,14 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
+         std::exit(1);
+     }
+     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+-    block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
+-                                                                                 max_blocks, scores, early, rows);
++    if (qsa_idx_fp16())
++        block_scores_multi_kernel<uint16_t><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps,
++                                                                                               (int) nq, max_blocks, scores,
++                                                                                               early, rows);
++    else
++        block_scores_multi_kernel<float><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps,
++                                                                                            (int) nq, max_blocks, scores,
++                                                                                            early, rows);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
+ }
+@@ -2353,8 +2442,12 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
+         if (simt_v == 2) {
+             const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
+             if (grid.y > 65535) return false;
+-            block_scores_simt2_kernel<32, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
+-                                                                                       max_blocks, reach, scores);
++            if (qsa_idx_fp16())
++                block_scores_simt2_kernel<32, 128, uint16_t><<<grid, 256, 0, (cudaStream_t) stream>>>(
++                    reinterpret_cast<const uint16_t*>(pooled), q_idx, steps, nq, max_blocks, reach, scores);
++            else
++                block_scores_simt2_kernel<32, 128><<<grid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
++                                                                                           max_blocks, reach, scores);
+             block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks,
+                                                                                     scores);
+             const cudaError_t e = cudaGetLastError();
+@@ -2364,6 +2457,11 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
+         return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (cudaStream_t) stream, rdna2);
+     }
+     if (!wmma_on || !sel_gfx12_device()) return false;
++    if (qsa_idx_fp16()) {   // the caller's warp kernel scores the fp16 keys
++        static std::atomic<bool> said{false};
++        idx_fp16_pass_over(said, "WMMA (STRATA_SELECT_WMMA)");
++        return false;
++    }
+     {
+         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+         const int64_t per = (int64_t) 4 * WITER * 16;
+diff --git a/engine/src/kernels/cuda/rope.cu b/engine/src/kernels/cuda/rope.cu
+index 807545eb8..86e16c8c9 100644
+--- a/engine/src/kernels/cuda/rope.cu
++++ b/engine/src/kernels/cuda/rope.cu
+@@ -121,6 +121,11 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
+         std::fprintf(stderr, "rope_neox_apply: n_rot %d must be even and <= head_dim %d\n", n_rot, head_dim);
+         std::exit(1);
+     }
++    if (cos_tab == nullptr || sin_tab == nullptr) {
++        std::fprintf(stderr, "rope_neox_apply: no RoPE table (STRATA_ROPE_TABLE_LAZY=1 left it out: the native rope and "
++                             "QSA indexer kernels were on when the session was sized); run without STRATA_ROPE_TABLE_LAZY\n");
++        std::exit(1);
++    }
+     const int threads = 128;
+     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
+     rope_neox_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, out, rows, head_dim, n_rot, cos_tab,
+diff --git a/engine/src/kernels/qsa_parity.cpp b/engine/src/kernels/qsa_parity.cpp
+index 3508ff38b..dbaf061b4 100644
+--- a/engine/src/kernels/qsa_parity.cpp
++++ b/engine/src/kernels/qsa_parity.cpp
+@@ -48,6 +48,7 @@
+ //     separate so a kernel bug cannot hide inside it.
+ #include "strata/kernels/qsa.hpp"
+ #include "strata/kernels/native_qsa_indexer.hpp"
++#include "strata/kernels/qsa_select.hpp"
+ 
+ #include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/rope.hpp"
+@@ -1629,6 +1630,244 @@ int main(int argc, char** argv) {
+         check(cudaStreamDestroy(cs), "csd");
+     }
+ 
++    // ================= STRATA_IDX_FP16: the fp16-key writers and scorers against the f32 ones =================
++    // Under the fp16 layout a writer stores f16_from_f32 of the very f32 key its f32 run stores (one rounding, to
++    // nearest even) and leaves `dead`, the tail and block_pos f32; a scorer widens each key exactly (every fp16 value
++    // is an f32) and accumulates in its f32 order.  So on any input: (a) a writer's fp16 pooled word is f16_from_f32 of
++    // its f32 word, bit for bit, and its other buffers are its f32 run's; (b) a scorer's scores over fp16 keys are its
++    // scores over the same keys widened and stored as f32, bit for bit.  HIP builds only: elsewhere the setter keeps
++    // f32 and the section is skipped.  The flag is back at f32 when the section ends.
++    if (!strata::kernels::qsa_set_idx_fp16(true)) {
++        std::printf("\n-- STRATA_IDX_FP16: skipped (this build keeps f32 keys)\n");
++    } else {
++        namespace kn = strata::kernels;
++        kn::qsa_set_idx_fp16(false);
++        std::printf("\n-- STRATA_IDX_FP16: the fp16-key writers and scorers against the f32 ones\n");
++        cudaStream_t cs = nullptr;
++        check(cudaStreamCreate(&cs), "cs");
++
++        // (a) the writers.  14 cells: three complete blocks and an open one of two.
++        const int64_t MC = 1024, NB = 14, NL = 2;
++        const int32_t BASE = 100;
++        const size_t prows = (size_t) (MC / R + 1) * IDXD, trows = (size_t) (R - 1) * IDXD;
++        std::vector<float> raws((size_t) (NL * NB * IDXD)), tsrc((size_t) NL * trows);
++        for (int64_t t = 0; t < NL * NB; ++t)
++            for (int64_t d = 0; d < IDXD; ++d)
++                raws[(size_t) (t * IDXD + d)] = (float) (gauss(rng) * std::pow(4.0, (double) (t % 4)));
++        for (auto& x : tsrc) x = (float) gauss(rng);
++        Dev<float> drawAll, dtsrc;
++        drawAll.put(raws);
++        dtsrc.put(tsrc);
++        struct Out { std::vector<uint8_t> pooled; std::vector<float> dead, tail; std::vector<int32_t> bpos; };
++        // writer w: 0 native one cell at a time, 1 native batch, 2 native steps (stride 3), 3 native steps over two
++        // layers with their tails restored first (cells 2..15), 4 the rope-table writer one cell at a time
++        auto write = [&](int w, bool f16) {
++            kn::qsa_set_idx_fp16(f16);
++            const int nl = w == 3 ? (int) NL : 1;
++            const size_t pbytes = prows * kn::qsa_idx_key_bytes(f16);
++            Dev<uint8_t> pooled[NL];
++            Dev<float> dead[NL], tail[NL];
++            Dev<int32_t> bpos[NL];
++            for (int i = 0; i < nl; ++i) {
++                pooled[i].alloc(pbytes); dead[i].alloc((size_t) IDXD); tail[i].alloc(trows); bpos[i].alloc(1);
++                check(cudaMemset(pooled[i].p, 0, pbytes), "zero");
++                check(cudaMemset(dead[i].p, 0, (size_t) IDXD * 4), "zero");
++                check(cudaMemset(tail[i].p, 0, trows * 4), "zero");
++                check(cudaMemset(bpos[i].p, 0, 4), "zero");
++            }
++            const kn::QsaIndexerBuffers b{tail[0].p, dead[0].p, reinterpret_cast<float*>(pooled[0].p), bpos[0].p};
++            kn::RopeScaling sc;
++            Dev<float> draw((size_t) IDXD);
++            Dev<int32_t> dpos((size_t) NB * 3);
++            if (w == 0 || w == 4) {
++                for (int64_t t = 0; t < NB; ++t) {
++                    check(cudaMemcpy(draw.p, &raws[(size_t) (t * IDXD)], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
++                    const int32_t tp = (int32_t) t;
++                    check(cudaMemcpy(dpos.p, &tp, 4, cudaMemcpyHostToDevice), "pos");
++                    if (w == 0) kn::native_qsa_indexer_append(draw.p, dpos.p, BASE, dw_kn.p, EPS, b, S, MC, sc, cs);
++                    else kn::indexer_key_append(draw.p, dpos.p, BASE, dw_kn.p, EPS, b, S, dcos.p, dsin.p, cs);
++                    check(cudaStreamSynchronize(cs), "sync");
++                }
++            } else if (w == 1) {
++                kn::native_qsa_indexer_append_batch(drawAll.p, NB, 0, BASE, dw_kn.p, EPS, b, S, MC, sc, cs);
++            } else {
++                const int stride = w == 2 ? 3 : 1;
++                std::vector<int32_t> hp((size_t) NB * stride, -1);
++                for (int64_t t = 0; t < NB; ++t) hp[(size_t) t * stride] = (int32_t) (w == 2 ? t : 2 + t);
++                check(cudaMemcpy(dpos.p, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice), "pos");
++                if (w == 2) {
++                    kn::native_qsa_indexer_append_steps(drawAll.p, dpos.p, stride, (int) NB, BASE, dw_kn.p, EPS, b, S, MC,
++                                                        sc, cs);
++                } else {
++                    kn::QsaIndexerLayers il;
++                    for (int i = 0; i < nl; ++i) {
++                        il.gamma[i] = dw_kn.p; il.tail_src[i] = dtsrc.p + (size_t) i * trows; il.tail[i] = tail[i].p;
++                        il.dead[i] = dead[i].p; il.pooled[i] = reinterpret_cast<float*>(pooled[i].p);
++                        il.block_pos[i] = bpos[i].p;
++                    }
++                    kn::native_qsa_indexer_append_steps_layers(drawAll.p, NB * IDXD, dpos.p, 1, (int) NB, BASE, EPS, il, nl,
++                                                               S, MC, sc, cs);
++                }
++            }
++            check(cudaStreamSynchronize(cs), "sync");
++            kn::qsa_set_idx_fp16(false);
++            Out o;
++            for (int i = 0; i < nl; ++i) {
++                const std::vector<uint8_t> p = pooled[i].get(pbytes);
++                const std::vector<float> dd = dead[i].get((size_t) IDXD), tt = tail[i].get(trows);
++                o.pooled.insert(o.pooled.end(), p.begin(), p.end());
++                o.dead.insert(o.dead.end(), dd.begin(), dd.end());
++                o.tail.insert(o.tail.end(), tt.begin(), tt.end());
++                o.bpos.push_back(bpos[i].get(1)[0]);
++            }
++            return o;
++        };
++        const char* writers[] = {"native, one cell at a time", "native batch", "native steps (stride 3)",
++                                 "native steps over 2 layers", "rope-table writer, one cell at a time"};
++        for (int w = 0; w < 5; ++w) {
++            const Out a = write(w, false), h = write(w, true);
++            const size_t words = a.pooled.size() / 4;
++            long long bad = 0, written = 0;
++            for (size_t i = 0; i < words; ++i) {
++                float f;
++                uint16_t hb;
++                std::memcpy(&f, a.pooled.data() + i * 4, 4);
++                std::memcpy(&hb, h.pooled.data() + i * 2, 2);
++                bad += hb != f16_from_f32(f);
++                written += f != 0.0f;
++            }
++            const bool rest = h.pooled.size() == words * 2 && a.dead.size() == h.dead.size() &&
++                              std::memcmp(a.dead.data(), h.dead.data(), a.dead.size() * 4) == 0 &&
++                              std::memcmp(a.tail.data(), h.tail.data(), a.tail.size() * 4) == 0 && a.bpos == h.bpos;
++            const long long layers = w == 3 ? NL : 1;
++            require(std::string(writers[w]) + ": fp16 pooled = f16(f32 pooled)", bad == 0 && written >= 3 * IDXD * layers,
++                    std::to_string(bad) + " of " + std::to_string(words) + " words wrong, " + std::to_string(written) +
++                        " written");
++            require(std::string(writers[w]) + ": dead, tail, block_pos unchanged", rest);
++        }
++
++        // (b) the scorers.  Three key sets (rows of different sequences read different keys) in both layouts; the
++        // fp16 values span normals, subnormals and exact zeros.  32771 cells: the gfx103x community default runs the
++        // simt2 tiles in qsa_block_scores_tc from 28672 tokens.
++        const int64_t CTX = 32771, NQ = 40, MB = CTX / R + 2;
++        const size_t kn_words = (size_t) (MB * IDXD);
++        std::uniform_int_distribution<int> expo(-22, 6), coin(0, 15);
++        Dev<float> wide[3], dead[3];
++        Dev<uint16_t> half[3];
++        for (int k = 0; k < 3; ++k) {
++            std::vector<uint16_t> hb(kn_words);
++            std::vector<float> wf(kn_words), dv((size_t) IDXD);
++            for (size_t i = 0; i < kn_words; ++i) {
++                const float v = coin(rng) == 0 ? 0.0f : std::ldexp((float) gauss(rng), expo(rng));
++                hb[i] = f16_from_f32(v);
++                wf[i] = f32_from_f16(hb[i]);
++            }
++            for (auto& x : dv) x = rnd(1.0);
++            wide[k].put(wf); half[k].put(hb); dead[k].put(dv);
++        }
++        std::vector<float> qv((size_t) (NQ * IDXN * IDXD));
++        for (auto& x : qv) x = rnd(1.0);
++        std::vector<int32_t> steps((size_t) (NQ * strata::kernels::kStepCount));
++        for (int64_t i = 0; i < NQ; ++i) {
++            int32_t* st = steps.data() + i * strata::kernels::kStepCount;
++            const int64_t pos = CTX - NQ + i;
++            st[strata::kernels::kStepPos] = (int32_t) pos;
++            st[strata::kernels::kStepNKv] = (int32_t) (pos + 1);
++            st[strata::kernels::kStepNBid] = (int32_t) ((pos + 1) / R);
++            st[strata::kernels::kStepWidth] = (int32_t) kn::qsa_selection_width(pos + 1, S);
++        }
++        const int64_t active = steps[(size_t) ((NQ - 1) * strata::kernels::kStepCount + strata::kernels::kStepNBid)] + 1;
++        Dev<float> dq;
++        Dev<int32_t> dsteps;
++        dq.put(qv);
++        dsteps.put(steps);
++        // run(keys, scores) launches one scorer over the key sets `keys` (f32 or fp16 bits); false: nothing launched.
++        // Every query's blocks 0..n_bid are compared, the two outputs pre-filled differently so an unwritten score
++        // cannot match.  `cells`: the output is per cell (n_kv of them) instead of per block.
++        auto scorer = [&](const std::string& name, int64_t nq, bool cells,
++                          const std::function<bool(const float* const*, float*)>& run) {
++            const size_t n_out = (size_t) (nq * MB * (cells ? R : 1));
++            Dev<float> s32(n_out), s16(n_out);
++            check(cudaMemset(s32.p, 0x7f, n_out * 4), "fill");
++            check(cudaMemset(s16.p, 0x3e, n_out * 4), "fill");
++            const float* kw[3] = {wide[0].p, wide[1].p, wide[2].p};
++            const float* kh[3] = {reinterpret_cast<const float*>(half[0].p), reinterpret_cast<const float*>(half[1].p),
++                                  reinterpret_cast<const float*>(half[2].p)};
++            kn::qsa_set_idx_fp16(false);
++            const bool r32 = run(kw, s32.p);
++            check(cudaDeviceSynchronize(), "scores");
++            kn::qsa_set_idx_fp16(true);
++            const bool r16 = run(kh, s16.p);
++            check(cudaDeviceSynchronize(), "scores");
++            kn::qsa_set_idx_fp16(false);
++            if (!r32 && !r16) { std::printf("  %-48s not launched here\n", name.c_str()); return; }
++            if (r32 && !r16) {   // WMMA: passed over under fp16 keys, the caller scores with the warp kernel
++                std::printf("  %-48s passed over for fp16 keys\n", name.c_str());
++                return;
++            }
++            const std::vector<uint32_t> a = [&] { std::vector<uint32_t> v(n_out); check(cudaMemcpy(v.data(), s32.p, n_out * 4, cudaMemcpyDeviceToHost), "D2H"); return v; }();
++            const std::vector<uint32_t> b = [&] { std::vector<uint32_t> v(n_out); check(cudaMemcpy(v.data(), s16.p, n_out * 4, cudaMemcpyDeviceToHost), "D2H"); return v; }();
++            long long bad = 0, n = 0;
++            for (int64_t i = 0; i < (cells ? 1 : nq); ++i) {
++                const int32_t* st = steps.data() + i * strata::kernels::kStepCount;
++                const int64_t upto = cells ? st[strata::kernels::kStepNKv] : st[strata::kernels::kStepNBid] + 1;
++                for (int64_t j = 0; j < upto; ++j, ++n) bad += a[(size_t) (i * MB + j)] != b[(size_t) (i * MB + j)];
++            }
++            require(name + ": fp16 keys = widened f32 keys", r32 && r16 && bad == 0,
++                    std::to_string(bad) + " of " + std::to_string(n) + " scores differ");
++        };
++        scorer("block scores, 40 queries", NQ, false, [&](const float* const* k, float* o) {
++            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs);
++            return true;
++        });
++        scorer("block scores, 40 queries, active count", NQ, false, [&](const float* const* k, float* o) {
++            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs, active);
++            return true;
++        });
++        scorer("block scores, 5 queries (multi)", 5, false, [&](const float* const* k, float* o) {
++            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, 5, MB, S, o, cs);
++            return true;
++        });
++        scorer("block scores, 1 query", 1, false, [&](const float* const* k, float* o) {
++            kn::qsa_block_scores(k[0], dead[0].p, dq.p, dsteps.p, 1, MB, S, o, cs);
++            return true;
++        });
++        scorer("rows, 6 rows over 3 key sets", 6, false, [&](const float* const* k, float* o) {
++            kn::QsaScoreRows sr;
++            for (int i = 0; i < 6; ++i) { sr.pooled[i] = k[i % 3]; sr.dead[i] = dead[i % 3].p; }
++            sr.n = 6;
++            kn::qsa_block_scores_rows(sr, dq.p, dsteps.p, 6, MB, S, o, cs);
++            return true;
++        });
++        scorer("QSAROWS, 4 queries", 4, false, [&](const float* const* k, float* o) {
++            return kn::qsa_block_scores_rows(k[0], dead[0].p, dq.p, dsteps.p, 4, MB, S, o, cs);
++        });
++        scorer("slots, 5 queries over 3 key sets", 5, false, [&](const float* const* k, float* o) {
++            const float* p[5];
++            const float* d[5];
++            for (int i = 0; i < 5; ++i) { p[i] = k[i % 3]; d[i] = dead[i % 3].p; }
++            return kn::qsa_block_scores_slots(p, d, dq.p, dsteps.p, 5, MB, S, o, cs);
++        });
++        scorer("slot groups, 3 groups of 3/1/4 rows", 8, false, [&](const float* const* k, float* o) {
++            kn::QsaScoreGroups g;
++            const int ntok[3] = {3, 1, 4};
++            for (int i = 0, first = 0; i < 3; first += ntok[i], ++i) {
++                g.pooled[i] = k[i]; g.dead[i] = dead[i].p; g.first[i] = first; g.ntok[i] = ntok[i];
++            }
++            g.ng = 3;
++            return kn::qsa_block_scores_slot_groups(g, dq.p, dsteps.p, MB, S, o, cs);
++        });
++        scorer("prompt scorer (qsa_block_scores_tc), 40 queries", NQ, false, [&](const float* const* k, float* o) {
++            return kn::qsa_block_scores_tc(k[0], dead[0].p, dq.p, dsteps.p, NQ, MB, S, o, cs, -1);
++        });
++        scorer("per-token cell scores (qsa_index_step)", 1, true, [&](const float* const* k, float* o) {
++            kn::qsa_index_step(k[0], dq.p, nullptr, S, dsteps.p, MB, o, cs);
++            return true;
++        });
++        check(cudaStreamDestroy(cs), "csd");
++        kn::qsa_set_idx_fp16(false);
++    }
++
+     std::printf("\nqsa: %d failures\n", g_bad);
+     if (g_bad) return 1;
+     if (selftest) std::printf("qsa_parity OK\n");
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 42ffa317c..390fd50ab 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -5485,7 +5485,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
+                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
+                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
+-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
++                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && st.idx_fp16) {
++                        // its f32 copy and rounding read keys that are fp16 bits already; the stages run this on their
++                        // own threads, and a function-local static is initialized once among them
++                        static const bool logged =
++                            std::fprintf(stderr, "strata prefill: STRATA_IDX_FP16_CHECK is ignored: the indexer keys are "
++                                                 "stored as FP16 (STRATA_IDX_FP16=1)\n") >= 0;
++                        (void) logged;
++                    } else if (f16chk) {
+                         static float *pooled16 = nullptr, *dead16 = nullptr;
+                         static int32_t* ids16 = nullptr;
+                         static double shared = 0, cells = 0;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index b1286750f..2543998f4 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5179,6 +5179,11 @@ int main(int argc, char** argv) {
+         return 2;
+     }
+     strata::core::qsa_set_kv_resident(o.kv_resident);
++    // STRATA_IDX_FP16=1 (opt-in): the QSA indexer's pooled keys as fp16, half their VRAM (qsa.hpp; HIP builds only)
++    if (const char* e = std::getenv("STRATA_IDX_FP16");
++        e != nullptr && e[0] == '1' && !strata::kernels::qsa_set_idx_fp16(true))
++        std::fprintf(stderr, "strata generate: STRATA_IDX_FP16=1 is ignored: only HIP builds have the FP16-key scorers; "
++                             "the indexer keys stay FP32\n");
+     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
+     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
+     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
+@@ -5347,6 +5352,20 @@ int main(int argc, char** argv) {
+         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
+         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+     }
++    // Set before the first session sizing (the layer split's estimates below): qsa_state_bytes reads them to leave the
++    // RoPE table out (STRATA_ROPE_TABLE_LAZY)
++    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
++    strata::kernels::native_rope_set_enabled(o.native_rope);
++    // --draft dflash2 without --draft-fallback mtp drafts alone: the MTP layer is not loaded (o.mtp is cleared below)
++    const bool df2_alone = o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp";
++    // STRATA_ROPE_TABLE_LAZY=1 (opt-in): the session's RoPE table is left out when nothing reads it (layer.hpp); a loaded
++    // MTP keeps it, as its drafter's non-native rope path would read it
++    if (const char* e = std::getenv("STRATA_ROPE_TABLE_LAZY"); e != nullptr && e[0] == '1') {
++        const bool mtp_loads = !o.mtp.empty() && !df2_alone;
++        strata::core::qsa_set_rope_table_lazy(!mtp_loads);
++        if (mtp_loads)
++            std::fprintf(stderr, "strata generate: STRATA_ROPE_TABLE_LAZY=1 is ignored with --mtp: the RoPE table is built\n");
++    }
+     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
+         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
+         return 2;
+@@ -6268,8 +6287,6 @@ int main(int argc, char** argv) {
+     strata::kernels::native_gdn_set_enabled(o.native_gdn);
+     strata::kernels::native_router_set_enabled(o.native_router);
+     strata::kernels::native_qsa_set_enabled(o.native_qsa);
+-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
+-    strata::kernels::native_rope_set_enabled(o.native_rope);
+     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
+     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+     int32_t* d_mrope = nullptr;
+@@ -6651,7 +6668,7 @@ int main(int argc, char** argv) {
+         std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
+         return 2;
+     }
+-    if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
++    if (df2_alone) {   // (unset or none)
+         const bool native_head = strata::core::Dflash2Drafter::head_native();
+         if ((!native_head && (o.mtp.empty() && o.mtp_draft_vocab.empty())) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE (or STRATA_DF2_HEAD=native) needs no MTP folder
+             std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
+@@ -7894,6 +7911,21 @@ int main(int argc, char** argv) {
+                                  "%.2f GiB of pinned RAM\n",
+                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
++        if (g.n_qsa_layers() > 0) {
++            const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
++            if (q0.idx_fp16) {
++                uint64_t rows = 0;
++                for (int64_t j = 0; j < ss.qsa_alloc; ++j) rows += (uint64_t) ss.qsa_states[ss.qsa_ord0 + j].idx_pooled_rows;
++                const double mib = (double) (rows * (uint64_t) g.idx_key_dim * 2) / 1048576.0;
++                std::fprintf(stderr, "strata generate: STRATA_IDX_FP16=1: the QSA indexer keys are stored as FP16: %.1f MiB "
++                                     "for %lld layers instead of %.1f MiB (%.1f MiB saved)\n",
++                             mib, (long long) ss.qsa_alloc, 2.0 * mib, mib);
++            }
++            if (q0.cos_tab == nullptr)
++                std::fprintf(stderr, "strata generate: STRATA_ROPE_TABLE_LAZY=1: the RoPE cos/sin table is not allocated "
++                                     "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
++                             (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
++        }
+         // the PLE block above built everything but the history, which session_init has just carved
+         ss.ple.hist = ss.ple_hist;
+         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
+@@ -14209,6 +14241,8 @@ int main(int argc, char** argv) {
+                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
+                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
+                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
++                // only when on, so the default's fingerprint (and its persisted files) stay as they were
++                if (strata::kernels::qsa_idx_fp16()) c.switches.push_back({"idx_fp16", 1});
+                 config_fp = strata::core::session_config_fingerprint(c);
+             }
+             id.model = *model_fp;
+@@ -23693,8 +23727,9 @@ int main(int argc, char** argv) {
+                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
+                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
+-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
+-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
++                    const size_t key_bytes = (size_t) strata::kernels::qsa_idx_key_bytes(st.idx_fp16);
++                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * key_bytes, h_pool);
++                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * key_bytes,
+                                            h_pool_full);
+                     // KV streaming: the host copy is the identity layout and holds every cell
+                     for (const auto& [pool, w] : kv_arrays(st)) {
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index ac5562ae2..ef6e99fd9 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -20787,6 +20787,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_IDX_FP16",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 5183,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "program",
++   "note": "STRATA_IDX_FP16=1: the QSA indexer's pooled keys are stored as FP16, half the VRAM of FP32 (engine/src/program/generate.cpp, engine/include/strata/kernels/qsa.hpp). HIP builds only; elsewhere it warns and the keys stay FP32.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_IDX_FP16_CHECK",
+    "backends": [
+@@ -59099,6 +59127,34 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_ROPE_TABLE_LAZY",
++   "backends": [
++    "cuda-hip"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/program/generate.cpp",
++     "line": 5363,
++     "backend": "cuda-hip",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "program",
++   "note": "STRATA_ROPE_TABLE_LAZY=1: the session's RoPE cos/sin table is not allocated when --native-rope and --native-qsa-indexer are on, STRATA_ROPE_TABLE is not 1 and no MTP layer is loaded (engine/include/strata/core/layer.hpp qsa_set_rope_table_lazy). Not on Mac.",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_ROUTER_BLOCK",
+    "backends": [
+-- 
+2.55.0
+
