@@ -46,7 +46,7 @@ source /path/to/rocm10-gfx103x/env.sh
 cmake -S engine -B build-hip-qwen4 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
-  -DSTRATA_HIP_ARCHS=gfx1030
+  -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DSTRATA_GEOMETRY=q4_lite
 cmake --build build-hip-qwen4 --target strata -j
 ```
 
