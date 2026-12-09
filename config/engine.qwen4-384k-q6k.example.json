@@ -4,6 +4,7 @@
   "backend": "hip",
   "port": 8080,
   "cwd": "<strata-source-tree>/terminal",
+  "tokenizer": "<models-nvme>/qwen4-35b-a3b-q6k/pack-trunk40/tokenizer",
   "args": [
     "--pack", "<models-nvme>/qwen4-35b-a3b-q6k/pack-trunk40",
     "--native", "<models-nvme>/qwen4-35b-a3b-q6k/<model>-trunk40.gguf",

@@ -9,7 +9,7 @@ Apply in order on top of commit `4e4ec7e28` (Strata `0.2.25`, engine `0.1.73`). 
 | 3 | [#7784](https://github.com/Niko1221/Strata/pull/7784) | `d42ff55e7` | `qwen4_intake: sync MTP indexer layout and serve test_tool_format` |
 | 4 | [#7797](https://github.com/Niko1221/Strata/pull/7797) | `e57ee194e` | `dflash2: generalize isomorphic CUDA drafter and serve gating for q4_lite` |
 
-The merge commits exist only on the fork branch [`unixyo/Strata` `research/qwen4-rdna2-20261204`](https://github.com/unixyo/Strata/tree/research/qwen4-rdna2-20261204), whose head `cc0fa3709` is `4e4ec7e28` + `0001..0007`. Each patch here was made with `git format-patch 4e4ec7e28..cc0fa3709`, and its `git patch-id --stable` matches its commit (7/7).
+The merge commits exist only on the fork branch [`unixyo/Strata` `research/qwen4-rdna2-20261204`](https://github.com/unixyo/Strata/tree/research/qwen4-rdna2-20261204). Its commit `cc0fa3709` is exactly `4e4ec7e28` + `0001..0007` and is the tree measured in the results; the branch head has since moved on with later opt-in commits (`ae1efb162` at the time of the 2026-12-09 update), and `cc0fa3709` remains its ancestor. Each patch here was made with `git format-patch 4e4ec7e28..cc0fa3709`, and its `git patch-id --stable` matches its commit (7/7). For a fresh install, follow the repository's [`AGENTS.md`](../../AGENTS.md).
 
 | Patch | Scope | Quality / Exactness | Key Switches |
 |---|---|---|---|
@@ -41,19 +41,25 @@ git fetch https://github.com/unixyo/Strata.git research/qwen4-rdna2-20261204
 git checkout -b qwen4-rdna2 4e4ec7e28
 git am /path/to/strata-rdna2-gfx1030-recipe/patches/qwen4/000[1-7]-*.patch
 
-# Configure and build for gfx1030 (example using AMD TheRock ROCm 10)
-source /path/to/rocm10-gfx103x/env.sh
+# Configure and build for gfx1030 (example using an AMD TheRock ROCm 10 tree)
+export ROCM_PATH=/absolute/path/to/rocm
+export PATH="$ROCM_PATH/bin:$PATH"
+export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cmake -S engine -B build-hip-qwen4 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
+  -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" \
   -DCMAKE_HIP_ARCHITECTURES=gfx1030 -DSTRATA_GEOMETRY=q4_lite
 cmake --build build-hip-qwen4 --target strata -j
 ```
+
+Without `CMAKE_HIP_ARCHITECTURES`, `engine/cmake/hip_backend.cmake` builds for `gfx1100`; with the compiler and prefix left to discovery, a system `/usr/bin/hipcc` or clang can be mixed in. The repository's [`AGENTS.md`](../../AGENTS.md) has the full procedure, including the required parity gates.
 
 To rebuild the base from upstream instead, check out `ac85058ca` and merge `0eed9de89`, `411887d78`, `d42ff55e7` and `e57ee194e` in that order (fetch `pull/<n>/head` first). If a pull request has moved on since, its head is no longer that commit; use the fork branch then.
 
 ## Launch
 
-Copy [`config/engine.qwen4-384k-q6k.example.json`](../../config/engine.qwen4-384k-q6k.example.json), fill in the `<...>` paths and start the server with it. It is the measured daily config: `--max-context 393216 --kv int8 --kv-resident 20480 --vram-reserve-mib 512`, DFlash2 `selq4` drafts (`--spec 6 --draft-conf 0.25 --lookup-chain 2`) and every switch above that the results use. The measurements, the accuracy gates and what is not bit-exact are in [`results/qwen4-35b-a3b-384k-q6k-rdna2.md`](../../results/qwen4-35b-a3b-384k-q6k-rdna2.md).
+[`config/engine.qwen4-384k-q6k.example.json`](../../config/engine.qwen4-384k-q6k.example.json) is the measured daily config (a snapshot): `--max-context 393216 --kv int8 --kv-resident 20480 --vram-reserve-mib 512`, DFlash2 `selq4` drafts (`--spec 6 --draft-conf 0.25 --lookup-chain 2`) and every switch above that the results use. Running it as is needs the DFlash2 `selq4` pack. To run it, fill in every `<...>` path with an absolute path (the engine runs with `cwd` set to `terminal/`), including `"tokenizer"`: `terminal/serve/server.py` reads the tokenizer from that key (or `--tokenizer`), and without it the server looks in its default `pack/full/tokenizer` and stops with `the model's tokenizer is missing`. `iq_pack.py` writes the tokenizer to `<pack-dir>/tokenizer`. Then start the server with the config. Without the DFlash2 pack, generate the public-core config from [`AGENTS.md`](../../AGENTS.md) instead. The measurements, the accuracy gates and what is not bit-exact are in [`results/qwen4-35b-a3b-384k-q6k-rdna2.md`](../../results/qwen4-35b-a3b-384k-q6k-rdna2.md).
 
 All patches carry Strata's MIT license. `0002` adds `engine/src/prefill/LICENSE.unixyo-int8-gemm` (MIT) for the int8 GEMM it ports.
