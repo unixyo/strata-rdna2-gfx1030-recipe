@@ -1,42 +1,60 @@
-# RDNA2(gfx1030)에서 Strata 돌리기: RX 6900 XT 한 장 + 램 64GB 레시피
+# RDNA2(gfx1030)에서 Strata 돌리기: RX 6900 XT 한 장 + RAM 64 GB 레시피
 
 [English](README.md)
 
-> **에이전트 우선 설치:** 코딩 에이전트는 [`AGENTS.md`](AGENTS.md)에서 시작한다. 기본 경로 하나(`unixyo/Strata` `research/qwen4-rdna2-20261204` 위의 Qwen4-35B-A3B `Q6_K`), 공개 코어와 선택 자산의 구분, 검증 게이트가 있다. 개별 환경 지원은 하지 않는다.
+이 저장소는 [Strata](https://github.com/Niko1221/Strata)를 패치하고 조정해서, 큰 MoE 모델을 **AMD Radeon RX 6900 XT 16 GB**(`gfx1030`, RDNA2) 한 장과 **RAM 64 GB**로 Linux에서 돌린 기록이다. RX 6900 XT는 AMD의 Linux용 ROCm 지원 목록에 없다. 이 저장소의 측정은 모두 이 카드 한 장에서 했다.
 
-이 저장소는 [Strata](https://github.com/Niko1221/Strata)로 Qwen3.8-Flash-Next를 **AMD Radeon RX 6900 XT 16GB 한 장**과 **램 64GB** 리눅스(ROCm) 기계에서 돌리면서 맞춘 설정, 패치, 측정값을 모은 것이다. Strata 문서는 RX 6000 패키지를 "실제 카드로 시험하지 않음"으로 적고 RX 6000 사용자의 보고를 요청하고 있다. 이 저장소는 그 보고 중 하나다.
+**시작하는 곳:** [`AGENTS.md`](AGENTS.md)(코딩 에이전트와 함께) 또는 [빠른 시작](#빠른-시작)(직접). 둘 다 기본은 벤치마크하지 않은 공개 코어이고, 무엇을 쟀는지는 다음 절에 있다.
 
-**이 기계의 결과:** 처음 읽는 9.7K~119K 프롬프트의 프리필 약 1,200~1,300 tok/s, 짧은 후속 요청의 디코드 50~64 tok/s, 컨텍스트 256K, 이미지 입력 켬. 같은 기계의 시작점은 프리필 382~414 tok/s(9.7K), 디코드 26~37 tok/s였다.
+## 현재 결과: Qwen4-35B-A3B 파생 모델, `Q6_K`, 2026-12-06
 
-> **2026-12-09 Qwen4-35B-A3B 업스트림 반영 현황 & 후속 업데이트 (`unixyo/Strata` [`research/qwen4-rdna2-20261204`](https://github.com/unixyo/Strata/tree/research/qwen4-rdna2-20261204) 및 비공개 동반 실험 리포):** 이 RX 6900 XT 스택에서 올린 Strata 업스트림 PR 2건의 변경분이 별도 커밋으로 릴리스에 반영됐고, 원본 PR 자체는 머지되지 않은 채 닫혔다(`merged: false`): **PR `#8318`**(`fused_gr` `Q8_0` `q8_inject` 수정 + `gr_parity` 테스트 변경분 — `#8211`에 통합되어 `v0.2.28` / 엔진 `0.1.76`에 반영, 추가한 테스트가 업스트림 CUDA `ptxas` 코드젠 버그까지 포착) 및 **PR `#8315`**(`384K` 설정 컨텍스트 기준 RX 6900 XT Q6_K 벤치마크 문서·결과 — 커밋 `559c5cb952`로 `v0.2.29`에 반영). 나머지 엔진 PR 5건은 `main` `3c18849d1`(`v0.2.29`+) 위로 리베이스하면서 `v0.2.29` 신규 `block_scores_multi_tiled_kernel`에 `STRATA_IDX_FP16` 지원을 추가했고, 새 draft carry PR로 올렸다(`#8316`→`#8984`, `#8407`→`#8985`, `#8323`→`#8986`, `#8322`→`#8987`, `#8319`→`#8988`). 리베이스 이후 각 PR에서 RX 6900 XT 타깃 HIP 빌드와 단위·패리티 검사를 수행했고(정확한 검증 커밋은 각 PR 본문 참조), 128K KL/PPL 검사와 전체 e2e serve 벤치는 리베이스 이후 다시 돌리지 않았다. 포크 브랜치 `research/qwen4-rdna2-20261204`에는 RDNA2 HIP `STRATA_WITH_LOOP` 이식(`Sol62-v1`/`alesha_v3` `THINK_ONLY`), `Eke-Hive` 2단계 한국어 혼입 필터(`qwen4-ko-filter`), `SuffixDrafter v5`, `--draft-conf-think`도 포함되어 있다. 이 64 GB RAM 기계의 장시간 다중 세션 `384K` 운용에서는 `20K` 초과 PCIe KV 스트리밍에서 관측한 KFD 스톨을 줄이려고 `--kv-resident 40960`을, 대화 캐시 메모리 압박을 피하려고 `--conversation-cache-slots 0`을 썼다(이 워크로드에서는 호스트 RAM 압박으로 스왑 스래싱 워치독 중단이 발생했었다).
->
-> **2026-12-06 Qwen4-35B-A3B (`Q6_K`, 384K) 업데이트 ([`patches/qwen4/`](patches/qwen4/README.md), [`results/qwen4-35b-a3b-384k-q6k-rdna2.md`](results/qwen4-35b-a3b-384k-q6k-rdna2.md), [`config/engine.qwen4-384k-q6k.example.json`](config/engine.qwen4-384k-q6k.example.json)):** Qwen4-35B-A3B를 `Q6_K` GGUF 그대로(저비트 재양자화 팩 없음) **`384K` 설정 컨텍스트**(`--max-context 393216 --kv int8 --kv-resident 20480`; 속도는 최대 `16,058` 토큰 프롬프트까지, 품질은 약 `128K`에서 측정)와 DFlash2로 **RX 6900 XT 16 GiB** + Ryzen 7 7800X3D + 램 64GB 한 대에서 돌린다. 전문가 `10,240`개 중 `4,884`개(`47.7%`)가 VRAM에 있고 나머지는 고정(pinned) 램에 있다. Strata `0.2.25` 개발 커밋 `4e4ec7e28`(`PR #7774` + `#7786/#7782/#7784/#7797`) 위의 패치 7개는 `gfx1030` 디코드 커널, 비트 일치 무재배열 `Q6_K` 전문가 커널, W8A8 `dense_i8` 프롬프트 GEMM, `kv_stream` 짧은 세션 빠른 경로, opt-in FP16 QSA 인덱서 키, 적응 계층 시드다. 이미 패치가 들어간 빌드에서 전문가를 mmap에서 고정 램 아레나로 옮기고 적응 계층 설정, `STRATA_Q6K_RDNA2=2`, `STRATA_L3_PF` 끄기를 더해 greedy `strata_bench`(칸마다 1회 실행) 기준 **4K 프리필 `2,105.5 tok/s`(`+28.2%`)**, **16K `2,457.0 tok/s`**, **채팅 `103.8 tok/s`(`+41.4%`)**, **에이전트 디코드 `107.9 tok/s`(`+40.3%`)**, 에이전트 첫 토큰 `2.76 → 1.67초`를 기록했다. 게이트: `STRATA_Q6K_RDNA2=2` 비트 일치(`max_abs 0.000e+00`), `STRATA_IDX_FP16=1` 128K KL `0.0274`(PPL `6.4648 → 6.4630`), `STRATA_ADAPT_CHECKRES=1` `256 windows, 0 with mismatches`. KFD GPU 멈춤(16K 요청 하나에서 최대 `16.4초`)이 낀 칸은 따로 표시했고, 기준선 16K 요청에도 멈춤이 끼어 있어 16K `+62.2%`는 과대 추정이다. `STRATA_DENSE_I8`와 `STRATA_GR_RDNA_Q8_MODE=3`은 W8A8 경로이며 끝단 품질은 측정하지 않았다.
->
-> **2026-12-04 Inkling-2-Mini (`strata-inkling`, `v0.2.24` + `PR #7335`) 업데이트 ([`patches/inkling2/`](patches/inkling2/README.md), [`results/inkling2-rdna2-pareto.md`](results/inkling2-rdna2-pareto.md)):** 루프 MoE 모델 `Inkling-2-Mini`(원본 체크포인트 `18.19 GiB`, `24 → 48` 방문/토큰)와 `DFlash2`를 단일 **RX 6900 XT 16 GiB** 안에 **`24/24` 100% 풀-VRAM 상주(`0` PCIe 스필, 여유 `612–648 MiB`)** 로 올리고 모든 신규 `gfx1030` 커널 `0 spill`을 달성했다. Wave32 `sdot4` SF4 MoE 이중 버퍼링 파이프라인(`BM64×BN128`, `196 VGPR`), `Q8_g32` + 2027번 이상치 고정 트렁크 완전 고속화, MSE 최적 `L20..23 MX8 → SF4` 트랜스코더, 4-split FP8 트리 Split-KV(2K 어텐션 `14.5 → 3.45–5.96 ms`), 온-GPU 무손실 샘플링 `DFlash2`(`temperature > 0`, 120-시드 $\chi^2$ 검증 + race 제거)를 결합해 순정 `v0.2.24`(`349.7 t/s` 2K 프리필 / `15.8–27.1 t/s` 디코드) 대비 최고 속도 티어 `t2c_sf4`로 **`2,067.7 tok/s` 2K 프리필(`0.99초`, `5.91×`)** 과 **`90.4 tok/s` 2K greedy DFlash2**, 균형 티어 `t2c_q8g32`로 **`65.7 tok/s` 일반 디코드** 와 **기준선을 이기는 `Top-1 97.66%` / `PPL 15.381` + `84.3 tok/s` 2K DFlash2**, 그리고 **실전 `temperature=0.7` 채팅 `72–90 tok/s`** 를 달성했다.
->
-> **2026-11-28 P4 + P5 + v4 업데이트 (`patches/v2/0006-*.patch`, `0007-*.patch`, [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md)):** 비트 일치 **P4** 디코드·CPU 최적화(`STRATA_MMVQ_RDNA2_IL=1`, 형상별 `DFlash2` `Q4_0` 자동 분기 `STRATA_DF2_RDNA2=1`, Zen 4 `Q2_0` 1-batch `STRATA_POOL_DEP_Q2=1` → **`DFlash2` Track A `86.17 → 91.16 tok/s`, `+5.79%`**), **P5** 16K 프리필 스테이징(`STRATA_I8_RDNA2_P5=1`, `STRATA_PF_P5_STAGE=1` → **16K combine `-57.85%`, `16k_r1` TTFT `12.97 → 12.61 s`**), 그리고 정상 경로에 추가 fence 없이 비동기 H2D 핀 메모리 재사용/해제 수명 경계를 닫은 **v4 `Prefill::Stager` 다중 요청 장애 복구 강화**(CPU 장애 주입 `47/47` 시나리오 통과)를 추가했다. Wave32에서 행렬 코어 없이 청크 삼각계(`WY` GDN, `0.33~0.91×`)가 `DPP8` 재귀보다 느린 원인과 미채택 후보(기본값 `0` 유지)도 함께 기록했으며, `v4` 예제 설정([`config/engine.v4-exact.example.json`](config/engine.v4-exact.example.json), [`config/engine.v4-dflash2.example.json`](config/engine.v4-dflash2.example.json))을 수록했다.
->
-> **2026-11-27 v3 업데이트 (`patches/v2/0005-v3-rdna2-zen4-exact-kernels.patch`, [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md)):** opt-in exact RDNA2·Zen 4 커널 6종(`STRATA_GDN_RDNA2=2`, `STRATA_QSA_RDNA2_LDS=1`, `STRATA_MMVQ_RDNA2_ROWS=1`, `STRATA_IQ512_EXACT_DOWN=1`, `STRATA_I8_RDNA2_SINGLE=1`, `STRATA_EXP_MODE=10`)을 `STRATA_IQ512_EXACT_GU=1`과 결합했다(CTest 28/28, settings 8/8, Metal `stubs_neon.cpp` strict syntax PASS). 전용 PCIe Gen4 NVMe(`--vram-reserve-mib 896`, `LM_I8` ON, 텍스트 전용) 웜 대칭 ABBA에서 무근사 **`EXACT_V3`** 는 전 구간 스텝당 시간 `-7.0%~-9.9%` 단축(`short`/`4k_r1`/`4k_r2` **`56.8~68.3 tok/s`**, 최고 **`69.19 tok/s`**), **`MTP6_V3`** 는 전 구간 스텝당 시간 `-3.5%~-4.2%` 단축(최고 **`98.76 tok/s` / `15.60 s`**)을 기록했다. `gfx1030` 최초 **DFlash2**(`selq4`, `STRATA_DF2_GEMM4=15`, `--spec 6 --draft-conf 0.5`) 2트랙 ABBA에서는 VRAM `~305 MiB` 절약(**`+155` 전문가 슬롯**)과 함께 코딩(**`101.2 tok/s`**, `+13.7%`, 최고 `105.9`)·4K 구조화(`+5.0%`)·논설(`+10.7%`)에서 `MTP6`를 앞섰고, 고엔트로피 `temp=1.0` 소설 창작·자유 수다에서는 `MTP6`가 `+4.5~5.9%` 우세했다.
->
-> **2026-11-26 v2 업데이트 (Strata `2af30ccaa`, 태그 `v0.2.21.1` = Terminal 버전, 커스텀 패치 빌드):** opt-in Phase 1·2 RDNA2 패치([`patches/v2/`](patches/v2/README.md), [`results/v2-phase1-2.md`](results/v2-phase1-2.md); 비표준 텍스트 전용, `n=1~2`) 기준 웜 4K~16K 디코드는 근사 라우팅 OFF(`EXACT_P2` routing-off 기준) **50~59 tok/s**, 근사 라우팅 ON(`P1_MTP6`, 출력 변경 `STRATA_ROUTE_SMART`) **89~101 tok/s**다. 매칭 16K 직접 SSD 읽기량은 **-55.5%**(`53.97 → 23.99 GiB`, 시간 `-11.4%` / 처리량 `+12.9%`, `STRATA_LM_I8=1`) 줄였고, 드리프트 완화형 `P2_CAL`(808토큰 1세트 기준 `SMART v1` 대비 추가 NLL `-66.1%`, 8태스크 채점 + `finish_reason=="stop"` 8/8), CPU 컴포넌트 검증 완료 Zen 4 AVX-512 exact IQ Gate/Up 패치(`STRATA_IQ512_EXACT_GU=1`, E2E 표 미포함), fail-closed `O_DIRECT` 오류 처리 및 읽기 전용 NVMe 워치독([`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py))을 포함한다.
+**무엇을 쟀고, 따라 하면 무엇을 돌리게 되나.** 아래 수치는 포크 `unixyo/Strata`의 빌드 `cc0fa3709`(그 포크의 병합 커밋 `4e4ec7e28` + [`patches/qwen4/0001..0007`](patches/qwen4/README.md))에서, 로컬에서 준비했고 공개하지 않은 DFlash2 초안 모델 등의 파일과 함께, 아래 조건에 적은 파생 모델의 `Q6_K` GGUF로 잰 것이다. [`AGENTS.md`](AGENTS.md)의 기본 설치는 공개 코어(브랜치 head `ae1efb162`, DFlash2 없음)에 사용자가 고른 공개 Qwen4-35B-A3B `Q6_K` GGUF를 쓰며, 어느 기계에서도 벤치마크하지 않았다. 그 설치에서 이 수치를 기대하면 안 된다.
+
+| | 일상 설정 | 같은 브랜치의 이전 빌드 | 변화 |
+|---|---:|---:|---:|
+| 4K 프롬프트(4,020토큰): 프리필 속도 | **2,106 tok/s** | 1,642 tok/s | +28% |
+| 4K 프롬프트: 첫 토큰까지 시간 | 1.93초 | 2.47초 | |
+| 16K 프롬프트(16,058토큰): 프리필 속도 | **2,457 tok/s** | ⚠ 1,515 tok/s | 적지 않음: 기준 쪽 요청에 5.8초 정지가 있었다 |
+| 채팅 디코딩, 질문 3개의 중앙값 | ⚠ **104 tok/s** | 73.4 tok/s | +41% |
+| 에이전트 디코딩, 5턴의 중앙값 | ⚠ **108 tok/s** | ⚠ 76.9 tok/s | +40% |
+| 에이전트 첫 토큰까지 시간, 1-5턴의 중앙값 | ⚠ **1.67초** | ⚠ 2.76초 | −40% |
+
+⚠ 그 칸의 요청 중 하나 이상에 KFD 드라이버 정지가 있었다. 정지 시간은 잃은 시간의 상한이고, [결과 문서](results/qwen4-35b-a3b-384k-q6k-rdna2.md)에 하나하나 적혀 있다. 프리필 속도는 엔진이 잰 프롬프트 읽기 수치(4,020토큰을 1,909 ms)이고, 첫 토큰까지 시간은 벤치마크가 잰 요청 전체 시간이다. 에이전트 첫 턴만 보면 첫 토큰까지 0.889초와 1.532초였고, 둘 다 정지가 없었다. 이전 빌드의 2.3초 정지는 그다음 턴(3.08초)에 있었고, 이 턴은 중앙값에 들어간다.
+
+**두 열 사이에 바뀐 것.** 여러 변경을 묶은 전후 비교다. 이전 빌드에도 앞선 패치들의 커널 스위치와 DFlash2가 이미 켜져 있었다. 변경 항목: 전문가 배치(mmap에서 고정 RAM 아레나로, VRAM 예약 896에서 512 MiB로), 프리페치·적응형 계층 및 기타 실행 스위치(각 실행의 업스트림 `config.json`에 나열), `Q6_K` 커널 모드 1에서 2로, 그리고 더 나중 빌드(`0007`이 들어간 `cc0fa3709`. 이전 빌드의 커밋은 기록되지 않았다). 한 빌드 안에서 `0007`을 껐다 켜 본 결과는 두 빌드 모두 "no decode gain beyond run-to-run spread"(실행 간 편차를 넘는 디코딩 향상 없음)였다. 이 모델로 순정 Strata는 측정하지 않았다.
+
+**조건.** 가중치는 Qwen4-35B-A3B 파생 모델의 `Q6_K` GGUF이고, 공식 Qwen 가중치가 아니다. 업스트림 보고서는 그 저장소와 파일 해시를 밝히지 않았다. 파일은 받은 그대로 썼고, 더 낮은 비트로 다시 양자화한 팩은 없다. `--max-context 393216`으로 설정했고, 이는 모델의 학습 컨텍스트 262,144를 넘는다. 속도는 16,058토큰까지의 프롬프트로 쟀고, 품질은 약 128K에서만 평가했다. 전문가 10,240개 중 4,884개가 VRAM에, 나머지는 고정 RAM에 있다. greedy `strata_bench`, 조건마다 1회 실행.
+
+**출력이 바뀌는 부분.** `native_expert_parity`에서 `Q6_K` 커널 모드 2는 시험한 경우(크기 0-8, grid 3과 9)에 모드 0과 비트 단위로 같았다. 128K에서 두 설정을 각자의 기준과 비교했다: int8 KV 캐시는 FP16 KV 대비 평균 KL 0.0238, FP16 인덱서 키와 지연 RoPE 테이블 조합은 FP32 인덱서 대비 평균 KL 0.0274. 둘 다 일상 설정 전체의 종단 간 품질 결과는 아니다. W8A8 경로 두 개가 두 열 모두에서 켜져 있었고 종단 간 품질 수치가 없다. 하나는 `STRATA_DENSE_I8`로, `patches/qwen4/0002`의 `dense_i8`을 켠다. `dense_i8`은 rdna2-diffusion-sage-hip의 int8 GEMM을 @Vop3p가 Strata에 통합한 것으로, [Strata PR #7519](https://github.com/Niko1221/Strata/pull/7519)에 공개됐다([Credit](patches/qwen4/README.md#credit) 참고). 다른 하나는 `STRATA_GR_RDNA_Q8_MODE=3`이다. 배치 설정은 어떤 전문가가 GPU에서 돌고 어떤 것이 CPU에서 도는지를 정한다. 배치 검사(256개 창, 불일치 0)는 상주 상태를 확인한 것이지 출력을 확인한 것이 아니다.
+
+**원본 데이터.** 업스트림 Strata가 이 벤치마크를 커뮤니티 보고서로 커밋했다(커밋 [`559c5cb`](https://github.com/Niko1221/Strata/commit/559c5cb9524257aa52a1c284f9cd3f6870465075)). 실행 9개 중 5개의 요청별 JSON, 엔진 로그, 설정이 [`data/`](https://github.com/Niko1221/Strata/tree/main/docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/data)에 있고, 위 두 열의 실행이 그 안에 있다. 나머지 4개는 요약만 있다.
+
+## 다른 사람들이 확인한 것
+
+- **RX 6800, Qwen4 패치**([#3](https://github.com/unixyo/strata-rdna2-gfx1030-recipe/issues/3)): 일곱 개가 모두 `git am`으로 적용됐고 동등성 검사 열 개를 모두 통과했다. 비교 대상은 보고자 자신의 포크에 단순 이식한 #7774이고, Unsloth `UD-IQ4_XS` 팩에서 DFlash2, `STRATA_DENSE_I8`(레시피가 exact가 아니라고 표시해 꺼 둠), 품질 벤치마크 없이 한 세션에서 칸마다 3회 실행했다: 채팅 디코딩 +8.9%, 에이전트 디코딩 +10.1%, 4K/16K 프롬프트 읽기 −1.3%/−1.4%, MTP 사이드카 디코딩(`--spec 4`) +12.9%. 보고자는 `Q6_K` 커널이 그 팩에 해당하지 않으며 위의 대표 수치는 다른 하드웨어에서 나온 것이라고 적었다("not reproduced here", 여기서 재현하지 않음).
+- **RX 6900 XT 두 장, INT8 프롬프트 커널**([#1](https://github.com/unixyo/strata-rdna2-gfx1030-recipe/issues/1)): Vop3p가 [rdna2-diffusion-sage-hip](https://github.com/unixyo/rdna2-diffusion-sage-hip)의 INT8 행렬 커널을 Strata 프롬프트 경로에 넣었고, 정규화 블록 Walsh-Hadamard 회전도 그쪽이 구현했다. 그쪽은 그 저장소의 `convrot256`에서 착안했다고 적었다. `convrot256`은 ConvRot 방법을 그 저장소에서 HIP로 옮긴 것이고, 그 방법 자체는 그 저장소에서 나온 것이 아니다. 이 레시피의 `patches/qwen4/0002`에 그 통합이 들어 있다([Credit](patches/qwen4/README.md#credit) 참고). Qwen3.8-Flash-Next `IQ3_S`, 같은 프로덕션 바이너리에서 회전 W8A8 대 FP16, 교차 2쌍: 프롬프트 읽기 4K +7.3%에서 128K +18.0%, Strata 정상성 검사 12/12. 그쪽의 열린 업스트림 PR [Niko1221/Strata#7519](https://github.com/Niko1221/Strata/pull/7519)는 리베이스한 업스트림 `main`에서 따로 잰 A/B를 보고한다.
+- **RX 6900 XT, Strata v0.2.27의 `.strata` 팩**([#2](https://github.com/unixyo/strata-rdna2-gfx1030-recipe/issues/2)): 이 팩은 `strata-q4-lite` 엔진에서 돈다. 보고자는 이 저장소의 예전 패치, 즉 Flash-Next GGUF 묶음(v3·v4 패치를 포함한 `patches/v2/`와 `patches/engine/`)과 Inkling-2 패치를 하나씩 살펴보고, 거의 모두 그 엔진에 해당하지 않는다고 확인했다([그쪽의 패치 표](https://github.com/aiordanescu/Strata/blob/3d17150cdb/docs/RDNA2_GFX1030.md)). 위의 Qwen4 패치 일곱 개에 관한 이슈는 아니다. 그 패치들은 `-DSTRATA_GEOMETRY=q4_lite`로 빌드한 GGUF `strata` 엔진에서 돌고 `strata-q4-lite`에서는 돌지 않지만, `strata-q4-lite`도 컴파일하는 커널 소스 여덟 개를 바꾼다(v0.2.27의 [`q4_mixer_sources.cmake`](https://github.com/Niko1221/Strata/blob/117c554a8/engine/src/q4lite/q4_mixer_sources.cmake#L5-L10)). 그 엔진에서는 시험하지 않았다. 예전 패치 중 `patches/engine/0005`(Vop3p의 Strata PR #3381 백포트) 하나는 보고자가 Qwen4에 맞게 고쳐 프롬프트 속도 +2~+3%를 쟀고, 비트 일치가 아니라 선택 사항으로 두었다. 2026-12-13에 보고자는 이 링크에 동의했고, 자기 기계가 이제 업스트림 v0.2.30에서 GGUF 경로(ISTA-DASLab의 GSQ-RCO `IQ3_XXS` Qwen4와 Qwen의 MTP 헤드, 루프 끔)로 돈다며 `patches/qwen4` 묶음이 "now applies to my setup, we'll report if we try it"(이제 내 설정에 적용되니, 시도하면 알려 주겠다)라고 적었다. 실행 결과는 아직 보고하지 않았다.
+
+## 이전 결과
+
+- **Inkling-2-Mini, 2026-12-04**([결과](results/inkling2-rdna2-pareto.md)): 16 GB 카드에 다 들어가도록 가중치를 다시 인코딩하는 최고 속도 계층에서 2K 프롬프트 읽기가 2,062.9-2,067.7 tok/s였고, 순정 Strata v0.2.24는 349.7 tok/s였다(5.91배). 이 범위가 몇 번의 속도 측정에서 나왔는지는 보고서에 없다. FP32 CPU 기준 대비 top-1 일치 95.3%는 별도의 `kld-eval` 패널(n = 128)에서 나온 값이다.
+- **Qwen3.8-Flash-Next, 2026년 10월**([results/README.md](results/README.md)): 하루 동안의 변경으로 9.7K 프롬프트가 382-414에서 약 1,200-1,300 tok/s로, 짧은 답변 디코딩이 26-37에서 50-64 tok/s로 올랐다. 대부분은 더 작은 양자화(IQ3_S에서 IQ3_XXS)와 설정에서 왔고, 디코딩 수치에는 출력을 바꾸는 스위치(`STRATA_ROUTE_RESIDENT`, 예시 설정에서 켜짐)가 포함돼 있다.
+
+## 어디에 무엇이 있나
+
+2026-11-26부터 2026-12-09까지의 날짜별 업데이트(v2, v3, P4/P5/v4, Inkling-2-Mini, Qwen4, 업스트림 현황)는 [`CHANGELOG.ko.md`](CHANGELOG.ko.md)에 최신순으로 있다. 각 항목에 패치와 결과 문서 링크가 있다.
 
 | | |
 |---|---|
-| [`hardware.md`](hardware.md) | 기계 사양, ROCm, 엔진 빌드 옵션 |
-| [`results/qwen4-35b-a3b-384k-q6k-rdna2.md`](results/qwen4-35b-a3b-384k-q6k-rdna2.md) | **2026-12-06 Qwen4-35B-A3B `Q6_K` 384K:** mmap 기준선 → 데일리 설정(4K `2,105.5 t/s`, 채팅 `103.8 t/s`, 에이전트 디코드 `107.9 t/s`), 정확도 게이트, KFD 멈춤 표 |
-| [`patches/qwen4/`](patches/qwen4/README.md) | **2026-12-06 Qwen4-35B-A3B 패치 `0001..0007`** (Strata `0.2.25` 개발 커밋 `4e4ec7e28` = `PR #7774` + `#7786/#7782/#7784/#7797` 베이스) |
-| [`results/inkling2-rdna2-pareto.md`](results/inkling2-rdna2-pareto.md) | **2026-12-04 Inkling-2-Mini:** `24/24` 풀-VRAM 파레토 곡선(`2,068 t/s` 2K `0.99초`, `90.4 t/s` 2K DF2, `t2c_q8g32` `Top-1 97.66%`, `temp=0.7` 120-시드 무손실 검증) |
-| [`patches/inkling2/`](patches/inkling2/README.md) | **2026-12-04 Inkling-2-Mini 패치 `0000..0004`** (Strata `v0.2.24` + `PR #7335` 베이스) |
-| [`results/`](results/README.md) | 기존 v0.1.42 측정 효과, VRAM 분해, 실제 요청 분포 |
-| [`results/v4-p4-p5-and-stager-hardening.md`](results/v4-p4-p5-and-stager-hardening.md) | **2026-11-28 P4+P5+v4:** `DFlash2` `91.16 tok/s` (`+5.8%`), 16K combine `-57.85%`, `Stager` `47/47` 장애 복구 강화 및 Wave32 경계 분석 |
-| [`results/v3-exact-kernels.md`](results/v3-exact-kernels.md) | **2026-11-27 v3:** 신규 exact RDNA2·Zen 4 커널 6종(`0005`), 단위 검증, Gen4 NVMe 웜 ABBA(`EXACT_V3` +10~15%, `MTP6_V3`), 리눅스 NVMe/PCIe 절전 메모 |
-| [`results/v2-phase1-2.md`](results/v2-phase1-2.md) | **2026-11-26 v2:** 커스텀 빌드 Phase 1·2 ABBA(`n=1~2`), 16K `LM_I8` I/O, 808토큰 드리프트·8태스크 완료 점검, CPU 전용 AVX-512 검증, 저장장치 완화 조치 |
-| [`rejected.md`](rejected.md) | 이 하드웨어에서 시도했다가 손해 본 것 (2026-12-06 보강) |
-| [`config/`](config/engine.v4-dflash2.example.json) | 자리표시자 서버 설정 (`engine.example.json` v0.1.42; `v2`/`v3`; **`engine.v4-exact.example.json` & `engine.v4-dflash2.example.json` v4**; **`engine.qwen4-384k-q6k.example.json` Qwen4-35B-A3B 384K**) |
-| [`patches/`](patches/README.md) | v0.1.42 패치(`patches/engine/`, `patches/serve/`) 및 **`2af30ccaa`용 v2~v4 누적 opt-in 패치 `0001..0007`**([`patches/v2/`](patches/v2/README.md)) |
-| [`scripts/nvme_watchdog.py`](scripts/nvme_watchdog.py) | 읽기 전용 sysfs 실시간 NVMe 상태·온도 워치독 및 단위 테스트(`test_nvme_watchdog.py`) |
+| [`AGENTS.md`](AGENTS.md) | 코딩 에이전트로 시작하는 곳: 기본 경로 하나(`unixyo/Strata` `research/qwen4-rdna2-20261204` 위의 공개 코어)와 검증 관문. 개별 환경 지원은 하지 않는다. |
+| [`hardware.md`](hardware.md) | 기계, ROCm 빌드, 엔진 빌드 플래그 |
+| [`results/`](results/) | 측정마다 파일 하나. `results/README.md`는 2026년 10월 Qwen3.8(v0.1.42) 보고서다 |
+| [`patches/`](patches/README.md) | 모든 패치 묶음과 각각의 기준 커밋 |
+| [`config/`](config/) | 경로를 지운 예시 설정 |
+| [`rejected.md`](rejected.md) | 이 하드웨어에서 시도했다가 진 것 |
+| [`CHANGELOG.ko.md`](CHANGELOG.ko.md) | 날짜별 업데이트, NVMe 워치독, 핸드북 §9.18 안내 |
 
-관련 자료: 같은 PC에서 잰 연산 단위 측정은 [RDNA2 gfx1030 AI 최적화 핸드북](https://github.com/unixyo/rdna2-gfx1030-ai-handbook)에 있다. 핸드북 §9.18은 이 레시피 위에서 한 Strata 프리필 후속 연구(typical-J 타일, warm 병목)이고, 이 레시피의 설정을 바꾸지 않는다.
+관련 자료: 같은 PC에서 잰 연산 단위 측정은 [RDNA2 gfx1030 AI 최적화 핸드북](https://github.com/unixyo/rdna2-gfx1030-ai-handbook)에 있다. 패치는 AI 모델과 함께 썼다. [기여](#기여)에는 v4와 P4/P5까지의 작업에 대해 모델 이름이 있고, Qwen4(`0001..0007`)와 Inkling-2 패치는 아직 없다.
 
 ## 빠른 시작
 
