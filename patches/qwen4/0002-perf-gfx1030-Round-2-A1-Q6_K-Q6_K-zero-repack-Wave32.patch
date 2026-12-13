@@ -4,6 +4,16 @@ Date: Sat, 5 Dec 2026 00:31:23 +0900
 Subject: [PATCH 2/7] perf(gfx1030): Round 2 A1 Q6_K/Q6_K zero-repack Wave32 +
  dense_i8 W8A8 prefill (16K 2334.6 tok/s)
 
+dense_i8 (engine/src/prefill/dense_i8.cu, dense_i8.h and its hooks in
+gemm.cu, gemm.hpp and prefill.cpp) is @Vop3p's Strata integration of the
+int8 GEMM rdna2_sdot4_128x128_prod from unixyo/rdna2-diffusion-sage-hip,
+published in https://github.com/Niko1221/Strata/pull/7519. The "Measured
+63-80 TOPS on Flash-Next's dense shapes, 1.79x ..." line in dense_i8.cu is
+a measurement @Vop3p made on their dual RX 6900 XT machine. This commit adds
+a gfx103x device check, a portable sdot4 fallback, STRATA_DENSE_I8_XREUSE
+and dense_i8_parity.cu. The Q6_K expert kernels in this commit are not
+part of #7519.
+
 ---
  engine/cmake/strata_gpu_engine.cmake         |  11 +-
  engine/include/strata/kernels/iq_kernels.hpp |   2 +

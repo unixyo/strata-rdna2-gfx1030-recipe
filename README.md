@@ -82,4 +82,4 @@ The exact commands, the optional assets and the VRAM/RAM starting points are in 
 
 ## License
 
-MIT. The patches are derived from Strata (MIT, Niko1221 and the Strata contributors). Patches 0002, 0003 and 0005 backport Strata PRs #1151, #1167 and #3381 by @Vop3p; the credit for those changes is theirs.
+MIT. The patches are derived from Strata (MIT, Niko1221 and the Strata contributors). Patches 0002, 0003 and 0005 backport Strata PRs #1151, #1167 and #3381 by @Vop3p; the credit for those changes is theirs. In the Qwen4 series, `dense_i8` in patch `0002` is @Vop3p's Strata integration of the int8 GEMM from rdna2-diffusion-sage-hip, published in [Strata PR #7519](https://github.com/Niko1221/Strata/pull/7519) (details in [`patches/qwen4/README.md`](patches/qwen4/README.md#credit)).

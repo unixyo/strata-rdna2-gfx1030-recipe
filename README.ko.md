@@ -82,4 +82,4 @@
 
 ## 라이선스
 
-MIT. 패치는 Strata(MIT, Niko1221 and the Strata contributors)에서 파생됐다. 패치 0002, 0003, 0005는 @Vop3p가 올린 Strata PR #1151, #1167, #3381을 백포트한 것이고, 그 변경의 공로는 원작자에게 있다.
+MIT. 패치는 Strata(MIT, Niko1221 and the Strata contributors)에서 파생됐다. 패치 0002, 0003, 0005는 @Vop3p가 올린 Strata PR #1151, #1167, #3381을 백포트한 것이고, 그 변경의 공로는 원작자에게 있다. Qwen4 시리즈의 패치 `0002`에 든 `dense_i8`은 rdna2-diffusion-sage-hip의 int8 GEMM을 @Vop3p가 Strata에 통합한 것으로, [Strata PR #7519](https://github.com/Niko1221/Strata/pull/7519)에 공개됐다(자세한 내용은 [`patches/qwen4/README.md`](patches/qwen4/README.md#credit)).

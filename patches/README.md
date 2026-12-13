@@ -32,3 +32,7 @@ Checked on 2026-10-30: all five apply with `git am` on a clean `v0.1.42` export.
 - Local benchmark scripts and promotion manifests.
 
 Upstream Strata is MIT licensed; these patches are derived from it and carry the same license.
+
+## `qwen4/` (apply on Strata `4e4ec7e28`)
+
+See [`qwen4/README.md`](qwen4/README.md). Its `0002` includes `dense_i8`, @Vop3p's Strata integration of the int8 GEMM from rdna2-diffusion-sage-hip, published in [Strata PR #7519](https://github.com/Niko1221/Strata/pull/7519); `0002`'s commit message links that PR, and the credit is spelled out in [`qwen4/README.md`](qwen4/README.md#credit).
